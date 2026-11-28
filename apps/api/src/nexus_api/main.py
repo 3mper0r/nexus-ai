@@ -11,6 +11,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from nexus_api import __version__
+from nexus_api.agent.model import AgentModel, ClaudeAgentModel
+from nexus_api.agent.service import AgentService
+from nexus_api.agent.tools import TOOL_SCHEMAS, DatabaseToolExecutor, ToolExecutor
 from nexus_api.api.v1.router import router as api_v1_router
 from nexus_api.core.body_limit import BodySizeLimitMiddleware
 from nexus_api.core.config import Settings
@@ -21,6 +24,7 @@ from nexus_api.db.engine import create_engine, create_sessionmaker
 from nexus_api.documents.ingestion import IngestionRunner
 from nexus_api.embeddings.base import Embedder
 from nexus_api.embeddings.provider import EmbedderProvider
+from nexus_api.extraction import ClaudeExtractor, ExtractionService, Extractor
 from nexus_api.llm.claude import ClaudeAnswerGenerator
 from nexus_api.llm.generator import AnswerGenerator
 from nexus_api.rag.service import ChatService
@@ -36,6 +40,9 @@ def create_app(
     *,
     embedder: Embedder | None = None,
     answer_generator: AnswerGenerator | None = None,
+    agent_model: AgentModel | None = None,
+    tool_executor: ToolExecutor | None = None,
+    extractor: Extractor | None = None,
 ) -> FastAPI:
     """Build a fully configured application.
 
@@ -45,6 +52,8 @@ def create_app(
     sentence-transformers model is loaded from the local cache in the background.
     ``answer_generator`` injects a generator (tests); by default Claude is used when
     ``ANTHROPIC_API_KEY`` is set, and grounded answers are disabled otherwise.
+    ``agent_model``, ``tool_executor`` and ``extractor`` do the same for agent mode and
+    structured extraction (M3).
     """
     if settings is None:
         settings = Settings()  # required values come from env
@@ -70,6 +79,28 @@ def create_app(
             generator = owned_generator = ClaudeAnswerGenerator(settings)
         chat = ChatService(sessionmaker, provider, settings, generator)
         chat.start()
+        model = agent_model
+        owned_agent_model: ClaudeAgentModel | None = None
+        if model is None and settings.llm_configured:
+            model = owned_agent_model = ClaudeAgentModel(settings, TOOL_SCHEMAS)
+        agent = AgentService(
+            sessionmaker,
+            settings,
+            model,
+            tool_executor or DatabaseToolExecutor(sessionmaker, provider, settings),
+            generation_slots=chat.slots,
+            ready=lambda: chat.ready,
+        )
+        app.state.agent_service = agent
+        owned_extractor: ClaudeExtractor | None = None
+        if extractor is None and settings.llm_configured:
+            owned_extractor = ClaudeExtractor(settings)
+        app.state.extraction_service = ExtractionService(
+            sessionmaker,
+            settings,
+            extractor or owned_extractor,
+            generation_slots=chat.slots,
+        )
         app.state.embedder_provider = provider
         app.state.ingestion_runner = runner
         app.state.chat_service = chat
@@ -90,6 +121,10 @@ def create_app(
             await chat.shutdown()
             if owned_generator is not None:
                 await owned_generator.aclose()
+            if owned_agent_model is not None:
+                await owned_agent_model.aclose()
+            if owned_extractor is not None:
+                await owned_extractor.aclose()
             await provider.shutdown()
             await engine.dispose()
             logger.info("application_shutdown")

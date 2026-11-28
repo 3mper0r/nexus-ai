@@ -33,7 +33,6 @@ from nexus_api.documents.repository import search_chunks
 from nexus_api.embeddings.provider import EmbedderProvider
 from nexus_api.llm.generator import (
     AnswerGenerator,
-    CitationRef,
     Completed,
     GenerationError,
     GenerationEvent,
@@ -42,7 +41,7 @@ from nexus_api.llm.generator import (
 )
 from nexus_api.llm.pricing import PRICES, cost_usd, reservation_usd
 from nexus_api.rag import repository
-from nexus_api.rag.citations import CitationResolver, marker
+from nexus_api.rag.citations import CitationResolver, CitationStream
 from nexus_api.rag.context import ContextDocument, assemble_context, context_chars
 from nexus_api.rag.errors import (
     ChatNotReadyError,
@@ -359,29 +358,20 @@ class ChatService:
         assert self._generator is not None  # noqa: S101 - checked in prepare()
         log = logger.bind(message_id=str(prepared.message_id))
         resolver = CitationResolver(prepared.documents)
-        parts: list[str] = []
-        pending: list[int] = []  # citation numbers of the current block
-        current_block: int | None = None
+        answer = CitationStream(resolver)
         completed: Completed | None = None
         started = time.perf_counter()
         ttft_ms: int | None = None
 
-        def close_block() -> str:
-            markers = "".join(marker(n) for n in dict.fromkeys(pending))
-            pending.clear()
-            if markers:
-                parts.append(markers)
-            return markers
-
         def outcome(
-            status: MessageStatus, *, error_code: str | None = None
+            status: MessageStatus, *, error_code: str | None = None, billed: bool = True
         ) -> repository.GenerationOutcome:
             usage = completed.usage if completed else None
             model = completed.model if completed else prepared.model
             price_model = model if model in PRICES else prepared.model
             return repository.GenerationOutcome(
                 status=status,
-                content="".join(parts),
+                content=answer.text,
                 citations=[c.as_json() for c in resolver.citations],
                 grounded=bool(resolver.citations)
                 if status in (MessageStatus.COMPLETE, MessageStatus.TRUNCATED)
@@ -393,7 +383,9 @@ class ChatService:
                 output_tokens=usage.output if usage else None,
                 # Unknown usage (cancelled/failed before the end): cost stays NULL and
                 # the reservation keeps counting against the budget.
-                cost_usd=Decimal(str(cost_usd(price_model, usage))) if usage else None,
+                cost_usd=Decimal(str(cost_usd(price_model, usage)))
+                if usage
+                else (None if billed else Decimal(0)),  # rejected before streaming: free
                 stop_reason=completed.stop_reason if completed else None,
                 stop_category=completed.stop_category if completed else None,
                 error_code=error_code,
@@ -410,33 +402,15 @@ class ChatService:
                 aclosing(upstream),
             ):
                 async for item in upstream:
-                    if isinstance(item, TextDelta):
-                        if (
-                            current_block is not None
-                            and item.block != current_block
-                            and (markers := close_block())
-                        ):
-                            yield _event("delta", {"text": markers})
-                        current_block = item.block
-                        if ttft_ms is None:
-                            ttft_ms = int((time.perf_counter() - started) * 1000)
-                        parts.append(item.text)
-                        yield _event("delta", {"text": item.text})
-                    elif isinstance(item, CitationRef):
-                        if current_block is not None and item.block != current_block:
-                            if markers := close_block():
-                                yield _event("delta", {"text": markers})
-                            current_block = item.block
-                        resolved = resolver.resolve(item)
-                        if resolved is not None:
-                            citation, is_new = resolved
-                            pending.append(citation.number)
-                            if is_new:
-                                yield _event("citation", citation.as_json())
-                    elif isinstance(item, Completed):
+                    if isinstance(item, Completed):
                         completed = item
-            if markers := close_block():
-                yield _event("delta", {"text": markers})
+                        continue
+                    if isinstance(item, TextDelta) and ttft_ms is None:
+                        ttft_ms = int((time.perf_counter() - started) * 1000)
+                    for name, data in answer.feed(item):
+                        yield _event(name, data)
+            for name, data in answer.close():
+                yield _event(name, data)
 
             status = {
                 "max_tokens": MessageStatus.TRUNCATED,
@@ -458,13 +432,14 @@ class ChatService:
             # Log first: under sse-starlette's anyio cancel scope, cancellation is
             # re-delivered at every await, so code after the shielded write never runs
             # (the write itself completes in its own task).
-            log.info("answer_cancelled", chars=sum(len(p) for p in parts))
+            log.info("answer_cancelled", chars=len(answer.text))
             await self._finalize(prepared.message_id, outcome(MessageStatus.CANCELLED))
             raise
         except GenerationError as exc:
             log.warning("answer_failed", code=exc.code, detail=exc.detail)
             await self._finalize(
-                prepared.message_id, outcome(MessageStatus.FAILED, error_code=exc.code)
+                prepared.message_id,
+                outcome(MessageStatus.FAILED, error_code=exc.code, billed=exc.billed),
             )
             yield _error_event(
                 prepared.message_id, exc.code, exc.message, exc.retryable, exc.retry_after

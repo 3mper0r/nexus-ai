@@ -11,14 +11,15 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, File, Query, Response, UploadFile, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
-from nexus_api.api.deps import DbSessionDep, IngestionRunnerDep, SettingsDep
+from nexus_api.api.deps import DbSessionDep, ExtractionServiceDep, IngestionRunnerDep, SettingsDep
 from nexus_api.core.errors import ErrorResponse
 from nexus_api.db.models import Document, DocumentStatus
 from nexus_api.documents import repository
 from nexus_api.documents.errors import DocumentBusyError, DocumentNotFoundError
 from nexus_api.documents.service import accept_upload
+from nexus_api.extraction import ExtractionResult
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -114,3 +115,21 @@ async def delete_document(document_id: uuid.UUID, session: DbSessionDep) -> None
             raise DocumentNotFoundError("Document not found.")
         raise DocumentBusyError("The document is still being processed.")
     await session.commit()
+
+
+class ExtractRequest(BaseModel):
+    focus: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+        | None
+    ) = None
+
+
+@router.post(
+    "/{document_id}/extract",
+    summary="Extract key facts with page numbers (structured output; calls Claude)",
+    responses={code: {"model": ErrorResponse} for code in (404, 409, 422, 429, 502, 503)},
+)
+async def extract_facts(
+    document_id: uuid.UUID, body: ExtractRequest, extraction: ExtractionServiceDep
+) -> ExtractionResult:
+    return await extraction.extract(document_id, body.focus)

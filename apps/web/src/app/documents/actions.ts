@@ -2,7 +2,8 @@
 
 import { refresh } from "next/cache";
 
-import { deleteDocument, uploadDocument } from "@/lib/api/documents";
+import { deleteDocument, extractFacts, uploadDocument } from "@/lib/api/documents";
+import type { ExtractionResult } from "@/lib/api/types";
 import { formatBytes, MAX_UPLOAD_BYTES } from "@/lib/format";
 
 export type UploadState =
@@ -61,4 +62,18 @@ export async function deleteAction(id: string): Promise<DeleteState> {
   }
   refresh();
   return { error: null };
+}
+
+export type ExtractState =
+  | { kind: "idle" }
+  | { kind: "done"; result: ExtractionResult }
+  | { kind: "error"; message: string };
+
+/** Structured extraction of key facts (M3). Server Action: the origin check is built in. */
+export async function extractAction(id: string, _previous: ExtractState, formData: FormData): Promise<ExtractState> {
+  const raw = formData.get("focus");
+  const focus = typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 300) : null;
+  const result = await extractFacts(id, focus);
+  if (!result.ok) return { kind: "error", message: result.error.message };
+  return { kind: "done", result: result.data };
 }

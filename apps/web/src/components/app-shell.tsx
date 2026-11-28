@@ -36,7 +36,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       <footer className="border-t border-border">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-4 font-mono text-xs text-muted sm:px-6">
           <span>NEXUS AI</span>
-          <span>M2 · grounded answers</span>
+          <span>M3 · agent mode</span>
         </div>
       </footer>
     </div>

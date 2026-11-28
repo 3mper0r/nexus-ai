@@ -3,7 +3,9 @@ import { connection } from "next/server";
 
 import { AutoRefresh } from "@/components/documents/auto-refresh";
 import { DeleteButton } from "@/components/documents/delete-button";
+import { DocumentActions } from "@/components/documents/extract-facts";
 import { StatusBadge } from "@/components/status-badge";
+import { getLlmStatus } from "@/lib/api/conversations";
 import { listDocuments } from "@/lib/api/documents";
 import type { DocumentOut } from "@/lib/api/types";
 import { failureMessage, formatBytes, formatTimestamp, STATUS_TONE } from "@/lib/format";
@@ -11,7 +13,9 @@ import { failureMessage, formatBytes, formatTimestamp, STATUS_TONE } from "@/lib
 export async function DocumentLibrary() {
   // Always reflect the database now, never build time.
   await connection();
-  const result = await listDocuments({ limit: 100 });
+  const [result, status] = await Promise.all([listDocuments({ limit: 100 }), getLlmStatus()]);
+  // null: extraction unavailable (no key, or the status could not be read).
+  const extractBudget = status.ok && status.data.extraction.configured ? status.data.extraction.char_budget : null;
 
   if (!result.ok) {
     return (
@@ -43,7 +47,7 @@ export async function DocumentLibrary() {
       ) : (
         <ul className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface">
           {documents.map((document) => (
-            <DocumentRow key={document.id} document={document} />
+            <DocumentRow key={document.id} document={document} extractBudget={extractBudget} />
           ))}
         </ul>
       )}
@@ -55,10 +59,10 @@ export async function DocumentLibrary() {
   );
 }
 
-function DocumentRow({ document }: { document: DocumentOut }) {
+function DocumentRow({ document, extractBudget }: { document: DocumentOut; extractBudget: number | null }) {
   const busy = document.status === "pending" || document.status === "processing";
   return (
-    <li className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+    <li className="flex flex-col gap-3 p-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <PdfIcon />
@@ -81,7 +85,12 @@ function DocumentRow({ document }: { document: DocumentOut }) {
           </p>
         )}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <DocumentActions
+        id={document.id}
+        filename={document.filename}
+        ready={document.status === "ready"}
+        extractBudget={extractBudget}
+      >
         {document.status === "ready" && (
           <Link
             href={`/search?doc=${document.id}`}
@@ -91,7 +100,7 @@ function DocumentRow({ document }: { document: DocumentOut }) {
           </Link>
         )}
         <DeleteButton id={document.id} filename={document.filename} disabled={busy} />
-      </div>
+      </DocumentActions>
     </li>
   );
 }

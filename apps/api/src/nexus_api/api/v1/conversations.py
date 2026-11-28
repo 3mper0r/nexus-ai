@@ -5,21 +5,27 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, Protocol
 
 from fastapi import APIRouter, Query, status
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sse_starlette import EventSourceResponse, ServerSentEvent
 from starlette.types import Receive, Scope, Send
 
-from nexus_api.api.deps import ChatServiceDep, DbSessionDep
+from nexus_api.agent import repository as agent_repository
+from nexus_api.api.deps import (
+    AgentServiceDep,
+    ChatServiceDep,
+    DbSessionDep,
+    ExtractionServiceDep,
+)
 from nexus_api.core.errors import ErrorResponse
-from nexus_api.db.models import Conversation, Message
+from nexus_api.db.models import AgentRun, AgentStep, Conversation, Message
 from nexus_api.rag import repository
 from nexus_api.rag.errors import ConversationBusyAppError, ConversationNotFoundError
-from nexus_api.rag.service import ChatService, PreparedAnswer
 
 router = APIRouter(tags=["conversations"])
 
@@ -47,6 +53,7 @@ class MessageOut(BaseModel):
 
     id: uuid.UUID
     role: str
+    mode: str
     content: str
     status: str
     citations: list[dict[str, Any]]
@@ -63,6 +70,7 @@ class MessageOut(BaseModel):
     ttft_ms: int | None
     total_ms: int | None
     created_at: datetime
+    agent: AgentRunOut | None = None
 
 
 class ConversationDetail(ConversationOut):
@@ -72,6 +80,36 @@ class ConversationDetail(ConversationOut):
 class AskRequest(BaseModel):
     content: QuestionText
     document_ids: list[uuid.UUID] | None = Field(default=None, max_length=50)
+    # "rag": one retrieval pass, one model call (M2). "agent": a bounded tool loop (M3);
+    # the agent chooses its own searches, so a document scope is not accepted there.
+    mode: Literal["rag", "agent"] = "rag"
+
+    @model_validator(mode="after")
+    def _agent_has_no_scope(self) -> AskRequest:
+        if self.mode == "agent" and self.document_ids:
+            raise ValueError("document_ids is not supported in agent mode")
+        return self
+
+
+class AgentStepOut(BaseModel):
+    ordinal: int
+    kind: str
+    name: str
+    status: str
+    input: dict[str, Any]
+    summary: dict[str, Any]
+    cost_usd: float | None
+    duration_ms: int | None
+
+
+class AgentRunOut(BaseModel):
+    id: uuid.UUID
+    status: str
+    stop_reason: str | None
+    model_calls: int
+    tool_calls: int
+    cost_usd: float | None
+    steps: list[AgentStepOut]
 
 
 class LlmStatus(BaseModel):
@@ -85,6 +123,8 @@ class LlmStatus(BaseModel):
     remaining_today_usd: float | None
     active_generations: int
     max_concurrent_generations: int
+    agent: dict[str, Any]
+    extraction: dict[str, Any]
 
 
 _ERRORS: dict[int | str, dict[str, object]] = {
@@ -92,9 +132,34 @@ _ERRORS: dict[int | str, dict[str, object]] = {
 }
 
 
-def _message_out(message: Message) -> MessageOut:
+def _message_out(
+    message: Message, run: tuple[AgentRun, list[AgentStep]] | None = None
+) -> MessageOut:
     out = MessageOut.model_validate(message)
     out.cost_usd = float(message.cost_usd) if message.cost_usd is not None else None
+    if run is not None:
+        agent_run, steps = run
+        out.agent = AgentRunOut(
+            id=agent_run.id,
+            status=agent_run.status,
+            stop_reason=agent_run.stop_reason,
+            model_calls=agent_run.model_calls,
+            tool_calls=agent_run.tool_calls,
+            cost_usd=float(agent_run.cost_usd) if agent_run.cost_usd is not None else None,
+            steps=[
+                AgentStepOut(
+                    ordinal=s.ordinal,
+                    kind=s.kind,
+                    name=s.name,
+                    status=s.status,
+                    input=s.input,
+                    summary=s.summary,
+                    cost_usd=float(s.cost_usd) if s.cost_usd is not None else None,
+                    duration_ms=s.duration_ms,
+                )
+                for s in steps
+            ],
+        )
     return out
 
 
@@ -135,9 +200,12 @@ async def list_conversations(
 async def get_conversation(conversation_id: uuid.UUID, session: DbSessionDep) -> ConversationDetail:
     conversation = await _conversation(session, conversation_id)
     messages = await repository.list_messages(session, conversation_id)
+    runs = await agent_repository.runs_for_messages(
+        session, [m.id for m in messages if m.mode == "agent" and m.role == "assistant"]
+    )
     return ConversationDetail(
         **ConversationOut.model_validate(conversation).model_dump(),
-        messages=[_message_out(m) for m in messages],
+        messages=[_message_out(m, runs.get(m.id)) for m in messages],
     )
 
 
@@ -168,11 +236,22 @@ async def delete_conversation(conversation_id: uuid.UUID, session: DbSessionDep)
     },
 )
 async def ask(
-    conversation_id: uuid.UUID, body: AskRequest, chat: ChatServiceDep
+    conversation_id: uuid.UUID, body: AskRequest, chat: ChatServiceDep, agent: AgentServiceDep
 ) -> EventSourceResponse:
     # Admission happens here, before the response starts: errors are plain JSON.
+    if body.mode == "agent":
+        run = await agent.prepare(conversation_id, body.content)
+        return answer_response(agent, run)
     prepared = await chat.prepare(conversation_id, body.content, body.document_ids)
     return answer_response(chat, prepared)
+
+
+class _AnswerService[P](Protocol):
+    """``ChatService`` (RAG mode) and ``AgentService`` (agent mode)."""
+
+    def stream(self, prepared: P) -> AsyncGenerator[dict[str, Any], None]: ...
+
+    async def abandon(self, prepared: P) -> None: ...
 
 
 class _AnswerEventSourceResponse(EventSourceResponse):
@@ -183,7 +262,7 @@ class _AnswerEventSourceResponse(EventSourceResponse):
     the generator is never started and so never runs its ``finally``.
     """
 
-    def __init__(self, chat: ChatService, prepared: PreparedAnswer, content: Any) -> None:
+    def __init__(self, chat: _AnswerService[Any], prepared: Any, content: Any) -> None:
         super().__init__(
             content,
             ping=15,
@@ -199,7 +278,7 @@ class _AnswerEventSourceResponse(EventSourceResponse):
             await asyncio.shield(self._chat.abandon(self._prepared))
 
 
-def answer_response(chat: ChatService, prepared: PreparedAnswer) -> EventSourceResponse:
+def answer_response[P](chat: _AnswerService[P], prepared: P) -> EventSourceResponse:
     async def events() -> Any:
         # aclosing: sse-starlette closes this iterator (aclose) when a send fails;
         # the close must reach chat.stream so it records the outcome and frees the slot.
@@ -213,5 +292,20 @@ def answer_response(chat: ChatService, prepared: PreparedAnswer) -> EventSourceR
 
 
 @router.get("/llm/status", summary="Answer model configuration, budget and usage today")
-async def llm_status(chat: ChatServiceDep) -> LlmStatus:
-    return LlmStatus.model_validate(await chat.status())
+async def llm_status(
+    chat: ChatServiceDep, agent: AgentServiceDep, extraction: ExtractionServiceDep
+) -> LlmStatus:
+    status = await chat.status()
+    status["agent"] = {
+        "configured": agent.configured,
+        "effort": agent.effort,
+        "limits": agent.limits.as_json(),
+        "active_runs": agent.slots.active,
+        "max_concurrent_runs": agent.slots.limit,
+    }
+    # Disclosed before anything is sent: how much of a document extraction may send.
+    status["extraction"] = {
+        "configured": extraction.configured,
+        "char_budget": extraction.char_budget,
+    }
+    return LlmStatus.model_validate(status)

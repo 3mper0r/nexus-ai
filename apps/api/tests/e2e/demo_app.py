@@ -13,11 +13,17 @@ Test infrastructure only; never used by the application.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import re
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from typing import Any
 
 from fastapi import FastAPI
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
+from nexus_api.agent.model import ModelTurn
 from nexus_api.core.config import Settings
+from nexus_api.extraction import ExtractedFact, ExtractionOutput, ExtractorReply
 from nexus_api.llm.generator import (
     CitationRef,
     Completed,
@@ -73,5 +79,99 @@ class DemoGenerator:
         )
 
 
+class DemoAgentModel:
+    """Scripted agent (M3): a note and two tool calls, then a cited, streamed answer.
+
+    The tools are real (PostgreSQL, embeddings); only the model is scripted. The final
+    answer cites the first two search results the tools returned.
+    """
+
+    model_name = "claude-sonnet-5-5"
+
+    def __init__(self, delay: float = 0.05) -> None:
+        self.delay = delay
+
+    async def stream(
+        self, messages: Sequence[BaseMessage], *, tool_choice: str
+    ) -> AsyncIterator[TextDelta | CitationRef | ModelTurn]:
+        await asyncio.sleep(0.5)
+        question = str(messages[-1].content)[:200]
+        usage = TokenUsage(input_uncached=900, cache_creation=0, cache_read=1715, output=120)
+        tool_results = sum(1 for m in messages if isinstance(m, ToolMessage))
+        if tool_results == 0 and tool_choice == "auto":
+            note = "I'll list the documents and search them."
+            for word in note.split(" "):
+                yield TextDelta(text=word + " ", block=0)
+                await asyncio.sleep(self.delay)
+            calls: list[dict[str, Any]] = [
+                {
+                    "name": "list_documents",
+                    "args": {"filename_contains": None},
+                    "id": f"toolu_{uuid.uuid4().hex[:12]}",
+                    "type": "tool_call",
+                },
+                {
+                    "name": "search_documents",
+                    "args": {"query": question, "document_ids": None, "top_k": 4},
+                    "id": f"toolu_{uuid.uuid4().hex[:12]}",
+                    "type": "tool_call",
+                },
+            ]
+            content: list[str | dict[str, Any]] = [{"type": "text", "text": note}]
+            content += [
+                {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["args"]}
+                for c in calls
+            ]
+            yield ModelTurn(
+                AIMessage(content=content, tool_calls=calls), usage, "tool_use", self.model_name
+            )
+            return
+        parts = [
+            ("## Findings\n\nThe documents answer this in two places. ", None),
+            ("The first passage states the main rule.", 0),
+            ("\n\n| Source | Point |\n|---|---|\n| First result | Main rule |\n\n", None),
+            ("A second passage adds a detail.", 1),
+        ]
+        searched = sum(
+            1 for m in messages if isinstance(m, ToolMessage) and isinstance(m.content, list)
+        )
+        for block, (text, cite) in enumerate(parts):
+            if cite is not None and searched:
+                yield CitationRef(
+                    block=block, search_result_index=0, start_block_index=0, end_block_index=1
+                )
+            for word in text.split(" "):
+                yield TextDelta(text=word + " ", block=block)
+                await asyncio.sleep(self.delay)
+        text = "".join(t for t, _ in parts)
+        yield ModelTurn(
+            AIMessage(content=[{"type": "text", "text": text}]), usage, "end_turn", self.model_name
+        )
+
+
+class DemoExtractor:
+    """Scripted extraction: one fact per page tag found, plus one on a page never sent
+    (which the API must drop)."""
+
+    model_name = "claude-sonnet-5-5"
+
+    async def extract(self, system: str, document: str) -> ExtractorReply:
+        await asyncio.sleep(0.8)
+        pages = [int(p) for p in re.findall(r'<page number="(\d+)">', document)][:5]
+        facts = [ExtractedFact(fact=f"A key fact stated on page {p}.", page=p) for p in pages]
+        facts.append(ExtractedFact(fact="A fact on a page that was never sent.", page=9999))
+        return ExtractorReply(
+            ExtractionOutput(facts=facts),
+            TokenUsage(input_uncached=1200, output=90),
+            "end_turn",
+            self.model_name,
+        )
+
+
 def create_demo_app() -> FastAPI:
-    return create_app(Settings(), answer_generator=DemoGenerator())
+    return create_app(
+        Settings(),
+        answer_generator=DemoGenerator(),
+        agent_model=DemoAgentModel(),
+        extractor=DemoExtractor(),
+    )

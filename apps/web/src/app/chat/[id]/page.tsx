@@ -55,6 +55,7 @@ async function Conversation({ params }: Pick<PageProps<"/chat/[id]">, "params">)
         conversationId={id}
         initialMessages={conversation.data.messages}
         configured={configured}
+        agentLimits={status.ok && status.data.agent.configured ? status.data.agent.limits : null}
       />
     </div>
   );

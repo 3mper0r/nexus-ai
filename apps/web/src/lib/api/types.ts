@@ -202,9 +202,35 @@ export type Citation = {
   text: string;
 };
 
+export type AnswerMode = "rag" | "agent";
+
+export type AgentStepStatus = "running" | "ok" | "error" | "refused" | "repeated" | "failed" | "cancelled";
+
+/** One step of an agent run: a model call or a tool call (no model reasoning is ever stored). */
+export type AgentStep = {
+  ordinal: number;
+  kind: "model" | "tool";
+  name: string;
+  status: AgentStepStatus;
+  input: Record<string, unknown>;
+  summary: Record<string, unknown>;
+  cost_usd: number | null;
+  duration_ms: number | null;
+};
+
+export type AgentRun = {
+  status: string;
+  stop_reason: string | null;
+  model_calls: number;
+  tool_calls: number;
+  cost_usd: number | null;
+  steps: AgentStep[];
+};
+
 export type ChatMessage = {
   id: string;
   role: "user" | "assistant";
+  mode: AnswerMode;
   content: string;
   status: MessageStatus;
   citations: Citation[];
@@ -221,6 +247,7 @@ export type ChatMessage = {
   ttft_ms: number | null;
   total_ms: number | null;
   created_at: string;
+  agent: AgentRun | null;
 };
 
 export type ConversationSummary = { id: string; title: string; created_at: string; updated_at: string };
@@ -237,6 +264,38 @@ export type LlmStatus = {
   remaining_today_usd: number | null;
   active_generations: number;
   max_concurrent_generations: number;
+  agent: {
+    configured: boolean;
+    effort: string;
+    limits: AgentLimits;
+    active_runs: number;
+    max_concurrent_runs: number;
+  };
+  extraction: { configured: boolean; char_budget: number };
+};
+
+export type AgentLimits = {
+  max_model_calls: number;
+  max_tool_calls: number;
+  max_parallel_tools: number;
+  timeout_seconds: number;
+  run_budget_usd: number;
+  max_tool_result_chars: number;
+};
+
+export type ExtractedFact = { fact: string; page: number };
+
+export type ExtractionResult = {
+  document_id: string;
+  filename: string;
+  pages_covered: number[];
+  truncated: boolean;
+  char_budget: number;
+  chars_sent: number;
+  facts: ExtractedFact[];
+  dropped_facts: number;
+  model: string;
+  cost_usd: number;
 };
 
 const isNumberOrNullValue = (v: unknown): v is number | null => v === null || typeof v === "number";
@@ -256,11 +315,42 @@ export function isCitation(value: unknown): value is Citation {
   );
 }
 
+const AGENT_STEP_STATUSES: readonly string[] = ["running", "ok", "error", "refused", "repeated", "failed", "cancelled"];
+
+export function isAgentStep(value: unknown): value is AgentStep {
+  return (
+    isRecord(value) &&
+    typeof value.ordinal === "number" &&
+    (value.kind === "model" || value.kind === "tool") &&
+    typeof value.name === "string" &&
+    AGENT_STEP_STATUSES.includes(value.status as string) &&
+    isRecord(value.input) &&
+    isRecord(value.summary) &&
+    isNumberOrNullValue(value.cost_usd) &&
+    isNumberOrNullValue(value.duration_ms)
+  );
+}
+
+export function isAgentRun(value: unknown): value is AgentRun {
+  return (
+    isRecord(value) &&
+    typeof value.status === "string" &&
+    isStringOrNullValue(value.stop_reason) &&
+    typeof value.model_calls === "number" &&
+    typeof value.tool_calls === "number" &&
+    isNumberOrNullValue(value.cost_usd) &&
+    Array.isArray(value.steps) &&
+    value.steps.every(isAgentStep)
+  );
+}
+
 export function isChatMessage(value: unknown): value is ChatMessage {
   return (
     isRecord(value) &&
     typeof value.id === "string" &&
     (value.role === "user" || value.role === "assistant") &&
+    (value.mode === "rag" || value.mode === "agent") &&
+    (value.agent === null || value.agent === undefined || isAgentRun(value.agent)) &&
     typeof value.content === "string" &&
     MESSAGE_STATUSES.includes(value.status as MessageStatus) &&
     Array.isArray(value.citations) &&
@@ -316,7 +406,30 @@ export function isLlmStatus(value: unknown): value is LlmStatus {
     isNumberOrNullValue(value.spent_today_usd) &&
     isNumberOrNullValue(value.remaining_today_usd) &&
     typeof value.active_generations === "number" &&
-    typeof value.max_concurrent_generations === "number"
+    typeof value.max_concurrent_generations === "number" &&
+    isRecord(value.agent) &&
+    typeof value.agent.configured === "boolean" &&
+    isRecord(value.agent.limits) &&
+    isRecord(value.extraction) &&
+    typeof value.extraction.configured === "boolean" &&
+    typeof value.extraction.char_budget === "number"
+  );
+}
+
+export function isExtractionResult(value: unknown): value is ExtractionResult {
+  return (
+    isRecord(value) &&
+    typeof value.document_id === "string" &&
+    typeof value.filename === "string" &&
+    Array.isArray(value.pages_covered) &&
+    typeof value.truncated === "boolean" &&
+    typeof value.char_budget === "number" &&
+    typeof value.chars_sent === "number" &&
+    Array.isArray(value.facts) &&
+    value.facts.every((f) => isRecord(f) && typeof f.fact === "string" && typeof f.page === "number") &&
+    typeof value.dropped_facts === "number" &&
+    typeof value.model === "string" &&
+    typeof value.cost_usd === "number"
   );
 }
 
@@ -338,9 +451,17 @@ export type StreamEvent =
         message_id: string;
         model: string;
         sources: { document_id: string; filename: string; passages: number }[];
+        mode?: AnswerMode;
+        limits?: AgentLimits;
       };
     }
-  | { event: "delta"; data: { text: string } }
+  | { event: "delta"; data: { text: string; step?: number } }
+  | { event: "step"; data: { step: number; model_call: number; final: boolean } }
+  | { event: "tool_call"; data: { step: number; id: string; name: string; input: Record<string, unknown> } }
+  | {
+      event: "tool_result";
+      data: { step: number; id: string; name: string; status: AgentStepStatus; summary: Record<string, unknown> };
+    }
   | { event: "citation"; data: Citation }
   | {
       event: "done";
@@ -354,6 +475,7 @@ export type StreamEvent =
         cost_usd: number | null;
         ttft_ms?: number | null;
         total_ms?: number | null;
+        agent?: { status: string; stop_reason: string | null; model_calls: number; tool_calls: number };
       };
     }
   | {
@@ -375,7 +497,28 @@ export function parseStreamEvent(name: string, raw: string): StreamEvent | null 
         ? ({ event: "meta", data } as StreamEvent)
         : null;
     case "delta":
-      return typeof data.text === "string" ? { event: "delta", data: { text: data.text } } : null;
+      return typeof data.text === "string"
+        ? { event: "delta", data: { text: data.text, step: typeof data.step === "number" ? data.step : undefined } }
+        : null;
+    case "step":
+      return typeof data.step === "number" && typeof data.model_call === "number" && typeof data.final === "boolean"
+        ? { event: "step", data: { step: data.step, model_call: data.model_call, final: data.final } }
+        : null;
+    case "tool_call":
+      return typeof data.step === "number" &&
+        typeof data.id === "string" &&
+        typeof data.name === "string" &&
+        isRecord(data.input)
+        ? { event: "tool_call", data: { step: data.step, id: data.id, name: data.name, input: data.input } }
+        : null;
+    case "tool_result":
+      return typeof data.step === "number" &&
+        typeof data.id === "string" &&
+        typeof data.name === "string" &&
+        AGENT_STEP_STATUSES.includes(data.status as string) &&
+        isRecord(data.summary)
+        ? ({ event: "tool_result", data } as StreamEvent)
+        : null;
     case "citation":
       return isCitation(data) ? { event: "citation", data } : null;
     case "done":

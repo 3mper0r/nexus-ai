@@ -157,6 +157,7 @@ class Message(Base):
         ForeignKey("conversations.id", ondelete="CASCADE")
     )
     role: Mapped[str] = mapped_column(String(16))
+    mode: Mapped[str] = mapped_column(String(8), server_default="rag", default="rag")
     content: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(16))
     # Snapshot of validated citations (filename, pages, passage text): history stays
@@ -181,6 +182,7 @@ class Message(Base):
 
     __table_args__ = (
         CheckConstraint("role IN ('user', 'assistant')", name="role_valid"),
+        CheckConstraint("mode IN ('rag', 'agent')", name="mode_valid"),
         CheckConstraint(f"status IN ({_MESSAGE_STATUSES})", name="status_valid"),
         Index("ix_messages_conversation_id_created_at", "conversation_id", "created_at"),
         Index("ix_messages_created_at", "created_at"),
@@ -201,6 +203,76 @@ class LlmUsage(Base):
     model: Mapped[str] = mapped_column(String(100))
     reserved_cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    kind: Mapped[str] = mapped_column(String(16), server_default="answer", default="answer")
+    run_id: Mapped[uuid.UUID | None] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    __table_args__ = (Index("ix_llm_usage_created_at", "created_at"),)
+    __table_args__ = (
+        CheckConstraint("kind IN ('answer', 'agent', 'extract')", name="kind_valid"),
+        Index("ix_llm_usage_created_at", "created_at"),
+        Index("ix_llm_usage_run_id", "run_id"),
+    )
+
+
+class AgentRunStatus(StrEnum):
+    RUNNING = "running"
+    COMPLETE = "complete"
+    LIMIT_REACHED = "limit_reached"  # a limit stopped tool use; an answer may still exist
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+
+
+_RUN_STATUSES = ", ".join(f"'{s.value}'" for s in AgentRunStatus)
+
+
+class AgentRun(Base):
+    """One agent-mode answer (ADR 0024). Counters and cost are updated per step."""
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE")
+    )
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("messages.id", ondelete="CASCADE"), unique=True
+    )
+    status: Mapped[str] = mapped_column(String(16))
+    stop_reason: Mapped[str | None] = mapped_column(String(32))
+    model_calls: Mapped[int] = mapped_column(Integer, server_default="0", default=0)
+    tool_calls: Mapped[int] = mapped_column(Integer, server_default="0", default=0)
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    limits: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (CheckConstraint(f"status IN ({_RUN_STATUSES})", name="status_valid"),)
+
+
+class AgentStep(Base):
+    """One model call or tool call of a run. Stores validated tool input and a result
+    summary; never model reasoning (thinking) and never full passage text."""
+
+    __tablename__ = "agent_steps"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"))
+    ordinal: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(8))
+    name: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    input: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_creation_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_read_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('model', 'tool')", name="kind_valid"),
+        UniqueConstraint("run_id", "ordinal", name="uq_agent_steps_run_id_ordinal"),
+    )

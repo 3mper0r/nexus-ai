@@ -12,9 +12,11 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from nexus_api.agent.service import AgentService
 from nexus_api.core.config import Settings
 from nexus_api.documents.ingestion import IngestionRunner
 from nexus_api.embeddings.provider import EmbedderProvider
+from nexus_api.extraction import ExtractionService
 from nexus_api.rag.service import ChatService
 
 
@@ -55,9 +57,21 @@ def get_chat_service(request: Request) -> ChatService:
     return chat
 
 
+def get_agent_service(request: Request) -> AgentService:
+    agent: AgentService = request.app.state.agent_service
+    return agent
+
+
+def get_extraction_service(request: Request) -> ExtractionService:
+    extraction: ExtractionService = request.app.state.extraction_service
+    return extraction
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 EngineDep = Annotated[AsyncEngine, Depends(get_engine)]
 DbSessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 EmbedderProviderDep = Annotated[EmbedderProvider, Depends(get_embedder_provider)]
 IngestionRunnerDep = Annotated[IngestionRunner, Depends(get_ingestion_runner)]
 ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]
+AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
+ExtractionServiceDep = Annotated[ExtractionService, Depends(get_extraction_service)]

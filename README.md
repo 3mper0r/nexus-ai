@@ -2,15 +2,16 @@
 
 An AI engineering platform built as a production-quality portfolio project.
 
-> **Status: Milestone 2 (Grounded answers).** PDFs are ingested and embedded locally
-> (M1). In `/chat`, questions in English, German and other languages are answered by
-> Claude **only from retrieved passages**, streamed live, with every claim linked to its
-> document and page. Token usage and cost are tracked against a daily budget.
-> No agents, tools or authentication yet.
+> **Status: Milestone 3 (Agent mode).** PDFs are ingested and embedded locally (M1). In
+> `/chat`, **RAG mode** answers from one retrieval pass and **Agent mode** researches with
+> three read-only tools (search, list documents, read pages) in a bounded LangGraph loop.
+> Both answer **only from retrieved passages**, streamed live, with every claim linked to
+> its document and page (M2). Documents offer a structured **Key facts** extraction. Every
+> model call is accounted for against a daily budget. No MCP or authentication yet.
 
-> **Privacy:** for grounded answers, the question, the retrieved passages and recent turns
-> of the conversation are sent to Anthropic's API. Embeddings and search stay local. Use
-> non-sensitive documents.
+> **Privacy:** for answers and extraction, the question, the retrieved passages or
+> document text, and recent turns of the conversation are sent to Anthropic's API.
+> Embeddings and search stay local. Use non-sensitive documents.
 
 ## What exists today
 
@@ -19,9 +20,11 @@ An AI engineering platform built as a production-quality portfolio project.
 | Backend | FastAPI app factory, lifespan-managed resources, Pydantic Settings, structlog, request-ID middleware, error envelope, CORS, body-size limit, `/api/v1/health/{live,ready}`, `/api/v1/documents`, `/api/v1/search` |
 | Ingestion | PDF validation (size, magic bytes, encryption, page count), per-page extraction with **pypdf**, page-bounded token-aware chunking, background ingestion with a bounded queue, status polling, SHA-256 deduplication, interruption recovery |
 | Embeddings | `intfloat/multilingual-e5-small` (384-d, MIT) via sentence-transformers on CPU-only PyTorch, pinned revision, offline loading |
-| Database | PostgreSQL 17 + pgvector 0.8.7 (Docker, `127.0.0.1:5434`), async SQLAlchemy 2.0, Alembic `0001` (pgvector) + `0002` (documents, chunks, HNSW cosine index) |
+| Database | PostgreSQL 17 + pgvector 0.8.7 (Docker, `127.0.0.1:5434`), async SQLAlchemy 2.0, Alembic `0001` (pgvector) + `0002` (documents, chunks, HNSW cosine index) + `0003`–`0005` (conversations, usage ledger, agent runs) |
 | Grounded answers | `/api/v1/conversations` + SSE answers: retrieval → `search_result` blocks → Claude (`claude-sonnet-5-5` via LangChain `ChatAnthropic`) → validated page citations; persistent conversations; reservation-based daily budget, concurrency limit, prompt caching, cancellation and crash recovery |
-| Frontend | Next.js 16 App Router, strict TypeScript, Tailwind v4, `/documents`, `/search`, `/chat` (streaming Markdown answers, citation chips and sources, Stop, budget panel), `/status` |
+| Agent mode | LangGraph `StateGraph` on `claude-sonnet-5-5` (effort `medium`); strict, Pydantic-validated read-only tools; hard limits per run (6 model calls, 10 tool calls, 120 s, $0.15) and 2 concurrent runs; per-call ledger accounting; persisted, inspectable trace (no reasoning stored); cancellation |
+| Structured extraction | `POST /api/v1/documents/{id}/extract`: key facts as Pydantic-validated JSON (`output_config.format`) with pages checked against the pages sent |
+| Frontend | Next.js 16 App Router, strict TypeScript, Tailwind v4, `/documents`, `/search`, `/chat` (RAG/Agent switch, streaming Markdown answers, live research trace with tool progress and retrieved sources, citation chips and sources, Stop, budget panel), "Key facts" on `/documents`, `/status` |
 | Quality | Ruff, mypy (strict), pytest (unit · real-DB integration · real-model), ESLint, `tsc`, GitHub Actions (routine CI + separate model workflow) |
 
 ## Repository layout
@@ -94,9 +97,16 @@ background a few seconds after the API starts (readiness says `loading` until th
    `What is a metric space?`. The answer streams in; citation chips link to the sources
    list (document, page, passage). Ask a follow-up, press **Stop** during an answer, and
    watch the budget panel. Ask something the documents don't cover: the answer says so.
+7. Switch the composer to **Agent** and ask a question that needs several lookups, e.g.
+   `Compare what the handbook says about leave with the travel policy's rules on flights`.
+   The **Research** panel shows each step live: the tools called, their arguments, status
+   and the documents and pages they retrieved. The answer cites the pages it used.
+   Reload: the trace is kept. Press **Stop** during research: finished steps are kept.
+8. On `/documents`, open **Key facts** on a ready document and press **Extract**: facts
+   with their page numbers, the number of unverifiable facts dropped, and the cost.
 
-Without an API key you can still see the full chat flow with a scripted generator (real
-retrieval, citations, streaming and persistence; no Claude):
+Without an API key you can still see the full chat, agent and extraction flows with
+scripted models (real retrieval, tools, citations, streaming and persistence; no Claude):
 `cd apps/api && uv run --env-file ../../.env uvicorn tests.e2e.demo_app:create_demo_app --factory`
 (instead of `make api`).
 
@@ -141,6 +151,10 @@ process environment variables; the Makefile injects `.env` with `uv run --env-fi
 | `LLM_DAILY_BUDGET_USD` | `1.00` | Daily spending limit (UTC); worst-case cost reserved per question |
 | `LLM_MAX_CONCURRENT_GENERATIONS` / `LLM_TIMEOUT_SECONDS` | `4` / `120` | Concurrency limit (429 beyond); per-answer timeout |
 | `RAG_TOP_K` / `RAG_CONTEXT_CHAR_BUDGET` / `RAG_HISTORY_TURNS` | `8` / `24000` / `4` | Passages retrieved; context size; history turns sent |
+| `AGENT_EFFORT` / `AGENT_MAX_MODEL_CALLS` / `AGENT_MAX_TOOL_CALLS` | `medium` / `6` / `10` | Agent effort and per-run step limits |
+| `AGENT_TIMEOUT_SECONDS` / `AGENT_RUN_BUDGET_USD` / `AGENT_MAX_CONCURRENT_RUNS` | `120` / `0.15` / `2` | Per-run time and cost caps; concurrent agent runs (429 beyond) |
+| `AGENT_MAX_TOOL_RESULT_CHARS` / `AGENT_TOOL_TIMEOUT_SECONDS` | `40000` / `10` | Retrieved text per run; timeout per tool call |
+| `EXTRACT_CONTEXT_CHAR_BUDGET` | `24000` | Document text sent for key-fact extraction |
 
 Frontend (optional `apps/web/.env.local`, see [`apps/web/.env.example`](apps/web/.env.example)):
 
@@ -165,17 +179,17 @@ Run `make help` for the full list.
 | `make test-unit` | Backend unit tests: **no database, no model** |
 | `make test-integration` | Integration tests against real PostgreSQL (fails, never skips, if the DB is down) |
 | `make test-model` | Real embedding model tests incl. end-to-end ingestion (needs `make models` + `make db-up`) |
-| `make test-llm` | Live Anthropic API tests (needs `ANTHROPIC_API_KEY`; a few cents) |
+| `make test-llm` | Live Anthropic API tests, RAG + agent + extraction (needs `ANTHROPIC_API_KEY`; about $0.06) |
 | `make test` | Unit + integration (no model, no API) |
 | `make check` | Everything routine CI runs (requires `make db-up`) |
 
 ## Testing strategy
 
-* **Unit** (`tests/unit`, 160 tests): hermetic. Real ASGI app in-process, database on a closed
+* **Unit** (`tests/unit`, 185 tests): hermetic. Real ASGI app in-process, database on a closed
   port, a deterministic feature-hashing embedder instead of the neural model, PDFs generated
   in-test (no binary fixtures). Covers chunking invariants, PDF validation/normalisation,
   filename sanitising, size limits (declared and streamed), error contracts, configuration.
-* **Integration** (`-m integration`, 59 tests): real PostgreSQL in a throwaway
+* **Integration** (`-m integration`, 92 tests): real PostgreSQL in a throwaway
   `<db>_test` database. Covers ingestion end to end, deduplication incl. concurrent
   duplicates, failure paths, graceful and crash interruption, the bounded queue, "no
   connection held while embedding", cascade delete, keyset pagination, HNSW usage, filtered
@@ -189,11 +203,26 @@ Run `make help` for the full list.
   server and PostgreSQL) and **contract tests** that run the real LangChain/Anthropic adapter
   against Claude's SSE wire format offline: citations, usage incl. cache, stop reasons,
   error mapping, cancellation.
-* **Live** (`-m llm`, 6 tests, opt-in): real model id, cited German answer, cache read on
-  the second request, "not found", prompt-injection resistance, cancellation. Each request
-  is recorded (tokens, cost, TTFT) and a cap (`LLM_TEST_BUDGET_USD`, default $0.50) stops
-  the run before overspending; `LLM_TEST_REPORT=<file>` writes the ledger. Last run: 6/6,
-  about $0.03 counting the cancelled request at its worst case.
+* **Agent** tests drive the real LangGraph loop, real tools and real PostgreSQL with a
+  scripted model (`ScriptedAgentModel`):
+  * citations from tool results;
+  * invalid or unknown tool calls, tool failures and timeouts, repeated calls;
+  * every limit (model calls, tool calls, run cost, daily budget, hard timeout,
+    concurrency);
+  * cancellation (also mid-batch), never-started streams, crash recovery;
+  * no connection held during model calls.
+
+  Contract tests check the agent's wire format (strict tools, `tool_choice`, thinking
+  blocks sent back, the final-answer notice merged after tool results).
+* **Live** (`-m llm`, 10 tests, opt-in):
+  * M2: model id, cited German answer, cache read, "not found", injection resistance,
+    cancellation.
+  * M3: a two-document comparison with validated citations, injection through tool
+    results, the forced tool-less final call, and structured extraction.
+
+  Each request is recorded (tokens, cost, TTFT), and a cap (`LLM_TEST_BUDGET_USD`, default
+  $0.50) stops the run before overspending. `LLM_TEST_REPORT=<file>` writes the ledger.
+  Last runs: 6/6 (M2, about $0.03), 4/4 (M3, $0.028).
 * Routine tests never see the API key, even when `.env` holds one: `tests/conftest.py`
   removes `ANTHROPIC_API_KEY` from the environment, and only `-m llm` gets it back.
 * Routine CI never downloads the model and never calls the Anthropic API;
@@ -203,8 +232,24 @@ Run `make help` for the full list.
 
 * [Architecture overview](docs/architecture/overview.md) · [ADRs](docs/decisions/)
 * [M1 implementation report](docs/milestones/m1-report.md) · [M1 plan](docs/milestones/m1-plan.md) · [M0 report](docs/milestones/m0-report.md)
+* [M3 implementation report](docs/milestones/m3-report.md) · [M3 plan](docs/milestones/m3-plan.md)
 * [M2 implementation report](docs/milestones/m2-report.md) · [M2 plan](docs/milestones/m2-plan.md)
-* Learning: [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+* Learning: [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+
+## Known limitations (M3)
+
+* Agent runs cost more and take longer than RAG answers. Measured: $0.02 for a
+  three-call run, 7 s; the first tool decision takes about 1.5–5 s at effort `medium`.
+  Reservations are conservative, so a tight run cap stops research early; the answer then
+  says what is missing.
+* Prompt caching covers the tools and the system prompt; tool results inside one run are
+  not cached (an option for M4).
+* A crash mid-run leaves the run `interrupted`; there is no resume (no checkpointer).
+* Agent mode does not take a document scope; the agent chooses its searches.
+* Extraction checks each fact's page, not its wording, and reads whole pages from the
+  start up to 24,000 characters (stated in the UI before sending; each result reports
+  `char_budget` and `chars_sent`).
+* MCP is planned for M4.
 
 ## Known limitations (M2)
 

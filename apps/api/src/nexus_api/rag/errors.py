@@ -33,3 +33,10 @@ class LlmBusyError(AppError):
 class LlmBudgetExceededError(AppError):
     status_code = 429
     code = "llm_budget_exceeded"
+
+
+class AgentBusyError(AppError):
+    """The concurrent agent-run limit is reached (M3)."""
+
+    status_code = 429
+    code = "agent_busy"

@@ -7,8 +7,8 @@ import { getLlmStatus, listConversations } from "@/lib/api/conversations";
 
 export default function ChatLayout({ children }: { children: ReactNode }) {
   return (
-    <div className="grid gap-8 lg:grid-cols-[16rem_minmax(0,1fr)]">
-      <aside className="space-y-4 lg:sticky lg:top-20 lg:self-start" aria-label="Conversations">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-8 lg:grid-cols-[16rem_minmax(0,1fr)]">
+      <aside className="min-w-0 space-y-4 lg:sticky lg:top-20 lg:self-start" aria-label="Conversations">
         <Suspense fallback={<SidebarSkeleton />}>
           <Sidebar />
         </Suspense>

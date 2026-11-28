@@ -56,6 +56,10 @@ class CitationRef:
     search_result_index: int
     start_block_index: int
     end_block_index: int
+    # The cited result's ``source`` as echoed by the API. When present it must match the
+    # source we sent at that index (checked by CitationResolver), a second guard
+    # besides the index range.
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +82,9 @@ class GenerationError(Exception):
     retryable: bool = False
     retry_after: int | None = None
     detail: str | None = field(default=None, repr=False)  # logged, never returned
+    # False when Anthropic rejected the request with an HTTP error before streaming:
+    # such requests are not billed, so their reservation is released (audit A2).
+    billed: bool = True
 
     def __post_init__(self) -> None:
         Exception.__init__(self, self.code)

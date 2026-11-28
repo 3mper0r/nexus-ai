@@ -7,18 +7,11 @@ behave as in production (httpx's in-process ASGI transport buffers responses).
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from decimal import Decimal
 from typing import Any
 
-import asyncpg
-import httpx
 import pytest
-import uvicorn
-from fastapi import FastAPI
 
 from nexus_api.api.v1.conversations import answer_response
 from nexus_api.core.config import Settings
@@ -31,124 +24,30 @@ from nexus_api.llm.generator import (
     TextDelta,
 )
 from nexus_api.llm.pricing import TokenUsage
-from nexus_api.main import create_app
-from tests.conftest import wait_until, wait_until_accepting
-from tests.fakes import HashEmbedder, ScriptedGenerator, cited_answer, make_pdf
+from tests.conftest import wait_until
+from tests.fakes import ScriptedGenerator, cited_answer
+from tests.integration.harness import (
+    Serve,
+    ask_sse,
+    clean_chat_tables,
+    fetch_value,
+    get_messages,
+    ingest_pdf,
+    make_serve,
+    new_conversation,
+)
 
 pytestmark = pytest.mark.integration
-
-Event = tuple[str, dict[str, Any]]
-Serve = Callable[..., AbstractAsyncContextManager[tuple[FastAPI, httpx.AsyncClient]]]
-
-
-async def _fetch(settings: Settings, query: str, *args: object) -> Any:
-    connection = await asyncpg.connect(
-        host=settings.postgres_host,
-        port=settings.postgres_port,
-        user=settings.postgres_user,
-        password=settings.postgres_password.get_secret_value(),
-        database=settings.postgres_db,
-        server_settings={"application_name": "nexus-test-observer"},
-    )
-    try:
-        return await connection.fetchval(query, *args)
-    finally:
-        await connection.close()
 
 
 @pytest.fixture(autouse=True)
 async def _clean(migrated_settings: Settings) -> None:
-    await _fetch(migrated_settings, "TRUNCATE documents, conversations, llm_usage CASCADE")
+    await clean_chat_tables(migrated_settings)
 
 
 @pytest.fixture
 def serve(migrated_settings: Settings) -> Serve:
-    """``async with serve(generator, **settings) as (app, client)`` on a real server."""
-
-    @asynccontextmanager
-    async def factory(
-        generator: ScriptedGenerator | None, **overrides: Any
-    ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
-        settings = migrated_settings.model_copy(update=overrides)
-        app = create_app(settings, embedder=HashEmbedder(), answer_generator=generator)
-        server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, lifespan="on")
-        )
-        task = asyncio.create_task(server.serve())
-        try:
-            await wait_until(lambda: server.started)
-            await wait_until_accepting(app)
-            port = server.servers[0].sockets[0].getsockname()[1]
-            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=20) as client:
-                yield app, client
-        finally:
-            server.should_exit = True
-            await task
-
-    return factory
-
-
-async def _ingest(client: httpx.AsyncClient, *pages: str) -> str:
-    data = make_pdf([[line] for line in pages] + [[f"marker{uuid.uuid4().hex[:8]}"]])
-    response = await client.post(
-        "/api/v1/documents", files={"file": ("handbook.pdf", data, "application/pdf")}
-    )
-    document_id: str = response.json()["id"]
-    async with asyncio.timeout(15):
-        # Polling another component's state over HTTP; there is no event to await.
-        while (await client.get(f"/api/v1/documents/{document_id}")).json()[  # noqa: ASYNC110
-            "status"
-        ] != "ready":
-            await asyncio.sleep(0.02)
-    return document_id
-
-
-async def _conversation(client: httpx.AsyncClient) -> str:
-    response = await client.post("/api/v1/conversations", json={})
-    assert response.status_code == 201
-    conversation_id: str = response.json()["id"]
-    return conversation_id
-
-
-def _parse(lines: list[str]) -> list[Event]:
-    events: list[Event] = []
-    name: str = "message"
-    data: list[str] = []
-    for line in lines:
-        if line == "":
-            if data:
-                events.append((name, json.loads("\n".join(data))))
-            name, data = "message", []
-        elif line.startswith(":"):
-            continue
-        else:
-            key, _, value = line.partition(":")
-            value = value.removeprefix(" ")
-            if key == "event":
-                name = value
-            elif key == "data":
-                data.append(value)
-    return events
-
-
-async def _ask(
-    client: httpx.AsyncClient, conversation_id: str, question: str, **body: Any
-) -> tuple[int, list[Event], dict[str, Any] | None]:
-    async with client.stream(
-        "POST",
-        f"/api/v1/conversations/{conversation_id}/messages",
-        json={"content": question, **body},
-    ) as response:
-        if response.headers.get("content-type", "").startswith("application/json"):
-            return response.status_code, [], json.loads(await response.aread())
-        lines = [line async for line in response.aiter_lines()]
-    return response.status_code, _parse([*lines, ""]), None
-
-
-async def _messages(client: httpx.AsyncClient, conversation_id: str) -> list[dict[str, Any]]:
-    detail = (await client.get(f"/api/v1/conversations/{conversation_id}")).json()
-    messages: list[dict[str, Any]] = detail["messages"]
-    return messages
+    return make_serve(migrated_settings)
 
 
 # --- happy path, citations, persistence ---------------------------------------------------
@@ -157,10 +56,10 @@ async def _messages(client: httpx.AsyncClient, conversation_id: str) -> list[dic
 async def test_grounded_answer_streams_with_validated_page_citations(serve: Serve) -> None:
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator) as (_, client):
-        document_id = await _ingest(client, "Glaciers carve valleys.", "Volcanoes erupt ash.")
-        conversation_id = await _conversation(client)
-        status, events, _ = await _ask(client, conversation_id, "What do glaciers do?")
-        messages = await _messages(client, conversation_id)
+        document_id = await ingest_pdf(client, "Glaciers carve valleys.", "Volcanoes erupt ash.")
+        conversation_id = await new_conversation(client)
+        status, events, _ = await ask_sse(client, conversation_id, "What do glaciers do?")
+        messages = await get_messages(client, conversation_id)
         conversation = (await client.get(f"/api/v1/conversations/{conversation_id}")).json()
 
     assert status == 200
@@ -204,9 +103,9 @@ async def test_grounded_answer_streams_with_validated_page_citations(serve: Serv
 async def test_no_retrieved_passages_means_no_api_call(serve: Serve) -> None:
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator) as (_, client):
-        conversation_id = await _conversation(client)  # no documents at all
-        status, events, _ = await _ask(client, conversation_id, "Anything?")
-        messages = await _messages(client, conversation_id)
+        conversation_id = await new_conversation(client)  # no documents at all
+        status, events, _ = await ask_sse(client, conversation_id, "Anything?")
+        messages = await get_messages(client, conversation_id)
 
     assert status == 200
     assert generator.requests == []
@@ -226,9 +125,9 @@ async def test_invalid_citations_from_the_model_are_never_shown(serve: Serve) ->
         ]
 
     async with serve(ScriptedGenerator(script)) as (_, client):
-        await _ingest(client, "Some content.")
-        conversation_id = await _conversation(client)
-        _, events, _ = await _ask(client, conversation_id, "Question?")
+        await ingest_pdf(client, "Some content.")
+        conversation_id = await new_conversation(client)
+        _, events, _ = await ask_sse(client, conversation_id, "Question?")
 
     assert [name for name, _ in events if name == "citation"] == []
     assert events[-1][1]["grounded"] is False
@@ -238,10 +137,10 @@ async def test_invalid_citations_from_the_model_are_never_shown(serve: Serve) ->
 async def test_follow_up_sends_completed_history_without_markers(serve: Serve) -> None:
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator) as (_, client):
-        await _ingest(client, "Data retention is three years.")
-        conversation_id = await _conversation(client)
-        await _ask(client, conversation_id, "How long is data kept?")
-        await _ask(client, conversation_id, "And after that?")
+        await ingest_pdf(client, "Data retention is three years.")
+        conversation_id = await new_conversation(client)
+        await ask_sse(client, conversation_id, "How long is data kept?")
+        await ask_sse(client, conversation_id, "And after that?")
 
     second = generator.requests[1]
     assert [(t.question, t.answer) for t in second.history] == [
@@ -269,10 +168,10 @@ async def test_stop_reasons_are_stored_transparently(
         ]
 
     async with serve(ScriptedGenerator(script)) as (_, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        _, events, _ = await _ask(client, conversation_id, "Question?")
-        messages = await _messages(client, conversation_id)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        _, events, _ = await ask_sse(client, conversation_id, "Question?")
+        messages = await get_messages(client, conversation_id)
 
     assert events[-1][1]["status"] == expected
     assert events[-1][1]["stop_category"] == category
@@ -292,10 +191,10 @@ async def test_failure_mid_stream_keeps_partial_text_and_reports_an_error_event(
         ]
 
     async with serve(ScriptedGenerator(script)) as (app, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        status, events, _ = await _ask(client, conversation_id, "Question?")
-        messages = await _messages(client, conversation_id)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        status, events, _ = await ask_sse(client, conversation_id, "Question?")
+        messages = await get_messages(client, conversation_id)
         llm_status = (await client.get("/api/v1/llm/status")).json()
         await wait_until(lambda: app.state.chat_service.slots.active == 0)
 
@@ -314,7 +213,7 @@ async def test_failure_mid_stream_keeps_partial_text_and_reports_an_error_event(
     assert messages[1]["content"] == "Partial answer"
     assert messages[1]["cost_usd"] is None
     # Unknown usage: the reservation keeps counting against the budget.
-    reserved = await _fetch(
+    reserved = await fetch_value(
         migrated_settings, "SELECT reserved_cost_usd FROM messages WHERE role = 'assistant'"
     )
     assert llm_status["spent_today_usd"] == pytest.approx(float(reserved))
@@ -328,8 +227,8 @@ async def test_client_disconnect_cancels_upstream_and_keeps_partial_text(serve: 
 
     generator = ScriptedGenerator(script, hold=hold)
     async with serve(generator) as (app, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
         async with client.stream(
             "POST", f"/api/v1/conversations/{conversation_id}/messages", json={"content": "Q?"}
         ) as response:
@@ -338,7 +237,7 @@ async def test_client_disconnect_cancels_upstream_and_keeps_partial_text(serve: 
                     break  # leaving the block closes the connection mid-stream
         await wait_until(lambda: generator.closed_early == 1)
         await wait_until(lambda: app.state.chat_service.slots.active == 0)
-        messages = await _messages(client, conversation_id)
+        messages = await get_messages(client, conversation_id)
 
     assert messages[1]["status"] == "cancelled"
     assert messages[1]["content"] == "First words"
@@ -356,14 +255,14 @@ async def test_closing_the_event_stream_records_cancellation_and_closes_upstream
         hold=hold,
     )
     async with serve(generator) as (app, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
         chat = app.state.chat_service
         prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None)
         events = chat.stream(prepared)
         names = [(await anext(events))["event"], (await anext(events))["event"]]
         await events.aclose()
-        messages = await _messages(client, conversation_id)
+        messages = await get_messages(client, conversation_id)
 
     assert names == ["meta", "delta"]
     assert generator.closed_early == 1, "upstream generator closed"
@@ -398,16 +297,16 @@ async def test_response_that_never_starts_frees_the_slot_and_the_conversation(
     never started and runs no ``finally``. The response must still clean up."""
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator) as (app, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
         chat = app.state.chat_service
         prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None)
         assert chat.slots.active == 1
         send, _ = _asgi_send_failing_at(0)  # http.response.start fails
         with pytest.raises(OSError, match="client went away"):
             await answer_response(chat, prepared)(_SCOPE, _never_disconnect, send)
-        messages = await _messages(client, conversation_id)
-        status, _, _ = await _ask(client, conversation_id, "Again?")  # not 409 busy
+        messages = await get_messages(client, conversation_id)
+        status, _, _ = await ask_sse(client, conversation_id, "Again?")  # not 409 busy
 
     assert chat.slots.active == 0, "generation slot released"
     assert len(generator.requests) == 1, "Claude is only called for 'Again?'"
@@ -426,14 +325,14 @@ async def test_send_failure_mid_stream_closes_the_answer_through_the_route(
         hold=hold,
     )
     async with serve(generator) as (app, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
         chat = app.state.chat_service
         prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None)
         send, sent = _asgi_send_failing_at(2)  # start and meta sent, first delta fails
         with pytest.raises(OSError, match="client went away"):
             await answer_response(chat, prepared)(_SCOPE, _never_disconnect, send)
-        messages = await _messages(client, conversation_id)
+        messages = await get_messages(client, conversation_id)
 
     assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
     assert chat.slots.active == 0, "generation slot released"
@@ -447,12 +346,12 @@ async def test_no_database_connection_is_held_while_generating(
     hold = asyncio.Event()
     generator = ScriptedGenerator(cited_answer, hold=hold)
     async with serve(generator) as (app, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        ask = asyncio.create_task(_ask(client, conversation_id, "Q?"))
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        ask = asyncio.create_task(ask_sse(client, conversation_id, "Q?"))
         await asyncio.wait_for(generator.started.wait(), 10)
         checked_out = app.state.engine.pool.checkedout()
-        in_transaction = await _fetch(
+        in_transaction = await fetch_value(
             migrated_settings,
             "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'nexus-api'"
             " AND state LIKE 'idle in transaction%'",
@@ -469,9 +368,9 @@ async def test_no_database_connection_is_held_while_generating(
 
 async def test_without_an_api_key_chat_is_disabled_but_search_works(serve: Serve) -> None:
     async with serve(None) as (_, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        status, _, error = await _ask(client, conversation_id, "Q?")
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        status, _, error = await ask_sse(client, conversation_id, "Q?")
         llm_status = (await client.get("/api/v1/llm/status")).json()
         search = await client.post("/api/v1/search", json={"query": "content"})
 
@@ -486,12 +385,12 @@ async def test_concurrency_limit_rejects_with_429(serve: Serve) -> None:
     hold = asyncio.Event()
     generator = ScriptedGenerator(cited_answer, hold=hold)
     async with serve(generator, llm_max_concurrent_generations=1) as (_, client):
-        await _ingest(client, "Content.")
-        first_conversation = await _conversation(client)
-        second_conversation = await _conversation(client)
-        first = asyncio.create_task(_ask(client, first_conversation, "Q1?"))
+        await ingest_pdf(client, "Content.")
+        first_conversation = await new_conversation(client)
+        second_conversation = await new_conversation(client)
+        first = asyncio.create_task(ask_sse(client, first_conversation, "Q1?"))
         await asyncio.wait_for(generator.started.wait(), 10)
-        status, _, error = await _ask(client, second_conversation, "Q2?")
+        status, _, error = await ask_sse(client, second_conversation, "Q2?")
         hold.set()
         await first
 
@@ -504,11 +403,11 @@ async def test_same_conversation_cannot_generate_twice_at_once(serve: Serve) -> 
     hold = asyncio.Event()
     generator = ScriptedGenerator(cited_answer, hold=hold)
     async with serve(generator) as (_, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        first = asyncio.create_task(_ask(client, conversation_id, "Q1?"))
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        first = asyncio.create_task(ask_sse(client, conversation_id, "Q1?"))
         await asyncio.wait_for(generator.started.wait(), 10)
-        status, _, error = await _ask(client, conversation_id, "Q2?")
+        status, _, error = await ask_sse(client, conversation_id, "Q2?")
         delete = await client.delete(f"/api/v1/conversations/{conversation_id}")
         hold.set()
         await first
@@ -522,10 +421,10 @@ async def test_same_conversation_cannot_generate_twice_at_once(serve: Serve) -> 
 async def test_exhausted_budget_rejects_before_calling_the_api(serve: Serve) -> None:
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator, llm_daily_budget_usd=0.0001) as (_, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        status, _, error = await _ask(client, conversation_id, "Q?")
-        messages = await _messages(client, conversation_id)
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        status, _, error = await ask_sse(client, conversation_id, "Q?")
+        messages = await get_messages(client, conversation_id)
 
     assert status == 429
     assert error is not None
@@ -550,7 +449,7 @@ async def test_concurrent_admissions_cannot_overspend_the_budget(
     try:
         conversation_ids = [uuid.uuid4() for _ in range(6)]
         for conversation_id in conversation_ids:
-            await _fetch(
+            await fetch_value(
                 migrated_settings,
                 "INSERT INTO conversations (id, title) VALUES ($1, 'race')",
                 conversation_id,
@@ -572,7 +471,7 @@ async def test_concurrent_admissions_cannot_overspend_the_budget(
             return "admitted"
 
         outcomes = await asyncio.gather(*(admit(c) for c in conversation_ids))
-        reserved = await _fetch(
+        reserved = await fetch_value(
             migrated_settings,
             "SELECT sum(reserved_cost_usd) FROM llm_usage",
         )
@@ -588,9 +487,9 @@ async def test_deleting_conversations_does_not_reopen_the_budget(serve: Serve) -
     its spend. The ledger keeps it."""
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator) as (_, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        await _ask(client, conversation_id, "Q?")
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        await ask_sse(client, conversation_id, "Q?")
         before = (await client.get("/api/v1/llm/status")).json()["spent_today_usd"]
         deleted = await client.delete(f"/api/v1/conversations/{conversation_id}")
         after = (await client.get("/api/v1/llm/status")).json()["spent_today_usd"]
@@ -606,11 +505,11 @@ async def test_question_without_passages_waits_for_a_streaming_answer(serve: Ser
     hold = asyncio.Event()
     generator = ScriptedGenerator(cited_answer, hold=hold)
     async with serve(generator) as (_, client):
-        await _ingest(client, "Content.")
-        conversation_id = await _conversation(client)
-        first = asyncio.create_task(_ask(client, conversation_id, "Q?"))
+        await ingest_pdf(client, "Content.")
+        conversation_id = await new_conversation(client)
+        first = asyncio.create_task(ask_sse(client, conversation_id, "Q?"))
         await asyncio.wait_for(generator.started.wait(), 10)
-        status, _, error = await _ask(
+        status, _, error = await ask_sse(
             client, conversation_id, "Elsewhere?", document_ids=[str(uuid.uuid4())]
         )
         hold.set()
@@ -628,7 +527,7 @@ async def test_startup_marks_interrupted_generations_and_keeps_their_reservation
     serve: Serve, migrated_settings: Settings
 ) -> None:
     conversation_id, message_id = uuid.uuid4(), uuid.uuid4()
-    await _fetch(
+    await fetch_value(
         migrated_settings,
         "WITH c AS (INSERT INTO conversations (id, title) VALUES ($1, 'Crashed') RETURNING id)"
         " INSERT INTO messages (id, conversation_id, role, content, status, citations, retrieved,"
@@ -636,7 +535,7 @@ async def test_startup_marks_interrupted_generations_and_keeps_their_reservation
         conversation_id,
         message_id,
     )
-    await _fetch(
+    await fetch_value(
         migrated_settings,
         "INSERT INTO llm_usage (id, model, reserved_cost_usd)"
         " VALUES ($1, 'claude-sonnet-5-5', 0.05)",
@@ -644,10 +543,10 @@ async def test_startup_marks_interrupted_generations_and_keeps_their_reservation
     )
     generator = ScriptedGenerator(cited_answer)
     async with serve(generator) as (_, client):
-        messages = await _messages(client, str(conversation_id))
+        messages = await get_messages(client, str(conversation_id))
         llm_status = (await client.get("/api/v1/llm/status")).json()
-        await _ingest(client, "Content.")
-        status, events, _ = await _ask(client, str(conversation_id), "Ask again?")
+        await ingest_pdf(client, "Content.")
+        status, events, _ = await ask_sse(client, str(conversation_id), "Ask again?")
 
     assert messages[0]["status"] == "interrupted"
     assert messages[0]["error_code"] == "interrupted"

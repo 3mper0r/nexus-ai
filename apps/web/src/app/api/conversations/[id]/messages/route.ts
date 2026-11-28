@@ -53,6 +53,10 @@ export async function POST(request: Request, ctx: RouteContext<"/api/conversatio
   if (typeof content !== "string" || !content.trim() || content.length > MAX_QUESTION_CHARS) {
     return error(422, "validation_error", `Ask a question of 1 to ${MAX_QUESTION_CHARS} characters.`);
   }
+  const mode = typeof payload === "object" && payload !== null && "mode" in payload ? payload.mode : "rag";
+  if (mode !== "rag" && mode !== "agent") {
+    return error(422, "validation_error", "Unknown answer mode.");
+  }
   if (
     documentIds !== undefined &&
     documentIds !== null &&
@@ -73,7 +77,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/conversatio
         Accept: "text/event-stream",
         "X-Request-ID": `web-${crypto.randomUUID()}`,
       },
-      body: JSON.stringify({ content, document_ids: documentIds ?? null }),
+      body: JSON.stringify({ content, document_ids: documentIds ?? null, mode }),
     });
   } catch {
     if (request.signal.aborted) return new Response(null, { status: 499 });

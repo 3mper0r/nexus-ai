@@ -25,7 +25,15 @@ from typing import Any
 from sqlalchemy import Select, delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from nexus_api.db.models import Conversation, LlmUsage, Message, MessageRole, MessageStatus
+from nexus_api.db.models import (
+    AgentRun,
+    AgentRunStatus,
+    Conversation,
+    LlmUsage,
+    Message,
+    MessageRole,
+    MessageStatus,
+)
 
 # Arbitrary, fixed key for pg_advisory_xact_lock: "NEXUS LLM budget".
 BUDGET_LOCK_KEY = 0x4E5855_4C4C4D
@@ -162,7 +170,7 @@ async def admit_generation(
         spent = await spent_today(session)
         if spent + reservation_usd > budget_usd:
             raise BudgetExceededError(spent, budget_usd)
-        user_id, assistant_id = await _insert_turn(session, conversation_id, question)
+        user_id, assistant_id = await insert_turn(session, conversation_id, question)
         session.add(
             Message(
                 id=assistant_id,
@@ -180,6 +188,43 @@ async def admit_generation(
         return AdmittedGeneration(user_id, assistant_id, reservation_usd)
 
 
+async def reserve_usage(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    kind: str,
+    model: str,
+    reservation_usd: Decimal,
+    budget_usd: Decimal,
+    run_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    """Reserve one model call that has no message of its own (an agent step, an
+    extraction) under the budget lock. Raises ``BudgetExceededError``."""
+    usage_id = uuid.uuid4()
+    async with sessionmaker() as session, session.begin():
+        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUDGET_LOCK_KEY})
+        spent = await spent_today(session)
+        if spent + reservation_usd > budget_usd:
+            raise BudgetExceededError(spent, budget_usd)
+        session.add(
+            LlmUsage(
+                id=usage_id,
+                model=model,
+                kind=kind,
+                run_id=run_id,
+                reserved_cost_usd=reservation_usd,
+            )
+        )
+    return usage_id
+
+
+async def settle_usage(
+    sessionmaker: async_sessionmaker[AsyncSession], usage_id: uuid.UUID, cost: Decimal
+) -> None:
+    """Replace a reservation with the actual cost."""
+    async with sessionmaker() as session, session.begin():
+        await session.execute(update(LlmUsage).where(LlmUsage.id == usage_id).values(cost_usd=cost))
+
+
 async def store_no_context_turn(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -193,7 +238,7 @@ async def store_no_context_turn(
         await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUDGET_LOCK_KEY})
         if await has_streaming_message(session, conversation_id):
             raise ConversationBusyError
-        user_id, assistant_id = await _insert_turn(session, conversation_id, question)
+        user_id, assistant_id = await insert_turn(session, conversation_id, question)
         session.add(
             Message(
                 id=assistant_id,
@@ -211,8 +256,8 @@ async def store_no_context_turn(
         return AdmittedGeneration(user_id, assistant_id, Decimal(0))
 
 
-async def _insert_turn(
-    session: AsyncSession, conversation_id: uuid.UUID, question: str
+async def insert_turn(
+    session: AsyncSession, conversation_id: uuid.UUID, question: str, *, mode: str = "rag"
 ) -> tuple[uuid.UUID, uuid.UUID]:
     user_id, assistant_id = uuid.uuid4(), uuid.uuid4()
     session.add(
@@ -220,6 +265,7 @@ async def _insert_turn(
             id=user_id,
             conversation_id=conversation_id,
             role=MessageRole.USER,
+            mode=mode,
             content=question,
             status=MessageStatus.COMPLETE,
             citations=[],
@@ -320,6 +366,12 @@ async def fail_interrupted_generations(sessionmaker: async_sessionmaker[AsyncSes
     Its reservation stays as the (conservative) cost because the real usage is unknown.
     """
     async with sessionmaker() as session, session.begin():
+        # Agent runs orphaned by the same crash (M3): same outcome, reservations kept.
+        await session.execute(
+            update(AgentRun)
+            .where(AgentRun.status == AgentRunStatus.RUNNING)
+            .values(status=AgentRunStatus.INTERRUPTED, completed_at=func.now())
+        )
         result = await session.execute(
             update(Message)
             .where(Message.status == MessageStatus.STREAMING)

@@ -1,4 +1,4 @@
-# Architecture overview (as of M2)
+# Architecture overview (as of M3)
 
 This document describes what is **implemented**. Planned components are listed
 separately and explicitly marked as such.
@@ -58,6 +58,14 @@ src/nexus_api/
 │   ├── generator.py     AnswerGenerator Protocol, typed events, GenerationError
 │   ├── claude.py        ChatAnthropic implementation: request layout, events, error mapping
 │   └── pricing.py       dated price table, cost and worst-case reservation
+├── agent/               (no HTTP) M3, ADRs 0022-0024
+│   ├── model.py         AgentModel Protocol; ClaudeAgentModel (strict tools, tool_choice auto|none)
+│   ├── tools.py         3 read-only tools: strict schemas, Pydantic inputs, DatabaseToolExecutor
+│   ├── graph.py         AgentRunner: LangGraph StateGraph, limits, evidence, per-call accounting
+│   ├── prompt.py        constant agent system prompt, final-answer notice
+│   ├── repository.py    admission, per-call reservations, steps, run outcome
+│   └── service.py       AgentService: admission, the run (own task), persistence, outcomes
+├── extraction.py        structured key-fact extraction (output_config.format), ADR 0025
 ├── rag/                 (no HTTP)
 │   ├── context.py       budgeted, per-document context assembly
 │   ├── citations.py     citation validation and numbering, markers
@@ -77,9 +85,9 @@ src/nexus_api/
     └── v1/
         ├── router.py    /api/v1 prefix
         ├── health.py    /health/live, /health/ready (database + embedding model)
-        ├── documents.py POST/GET/GET{id}/DELETE /documents
+        ├── documents.py POST/GET/GET{id}/DELETE /documents, POST /documents/{id}/extract
         ├── search.py    POST /search
-        └── conversations.py  /conversations CRUD, POST …/messages (SSE), GET /llm/status
+        └── conversations.py  /conversations CRUD, POST …/messages (SSE; mode rag|agent), GET /llm/status
 ```
 
 ### Layering
@@ -199,6 +207,36 @@ POST /api/v1/conversations/{id}/messages {content, document_ids?}
 
 Details: ADRs [0016](../decisions/0016-rag-pipeline-and-answer-generator.md)–[0021](../decisions/0021-chat-ui-markdown-and-error-model.md).
 
+## Agent mode and structured extraction (M3)
+
+```
+POST /api/v1/conversations/{id}/messages {content, mode: "agent"}
+ admission (JSON errors before the first byte)
+   key configured? (503) · agent slot (429 agent_busy, max 2) · generation slot (429)
+   ONE txn under the budget lock: busy (409) · daily budget for call 1 (429) ·
+       user + assistant rows (mode agent) · llm_usage row (call 1) · agent_runs row
+ run (graph in its own asyncio task; events via LangGraph's stream writer)
+   agent node:  guard (last allowed call → tool_choice none; run cap; daily reservation)
+                → Claude (strict tools, effort medium) → delta/citation events
+                → settle ledger row, record step   (no DB connection during the call)
+   tools node:  limit check (count, time, retrieved text) → validate (Pydantic) →
+                repeat cache → execute ≤ 3 in parallel (own read session each, 10 s timeout)
+                → tool_call/tool_result events → step rows as each tool finishes
+                → if the next tool step + a final call might not fit: final = True
+   citations: tool results carry search_result blocks; indices refer to every search
+              result sent in the run (in order), source must match
+   end: message (answer, citations, totals) + run (status, stop_reason) in short txns
+   stop/disconnect → task cancelled → upstream closed → cancelled (partial kept)
+   hard deadline → failed (agent_timeout) · startup → running runs become interrupted
+
+POST /api/v1/documents/{id}/extract {focus?}
+   document ready? → whole pages ≤ 24k chars (page tags defused) → ledger reservation
+   → Claude output_config.format (ExtractionOutput) → settle → drop facts on pages not
+   sent → {facts: [{fact, page}], dropped_facts, truncated, cost}
+```
+
+Details: ADRs [0022](../decisions/0022-agent-orchestration-with-langgraph.md)–[0025](../decisions/0025-structured-extraction.md).
+
 ## Frontend (`apps/web`)
 
 ```text
@@ -213,9 +251,9 @@ src/
 │   ├── chat/              layout (conversation list, budget, disclosure), page, [id]/page, actions
 │   └── api/conversations/[id]/messages/route.ts   SSE proxy (same-origin, JSON, abort-linked)
 ├── components/            app-shell, nav-link (client), status-badge
-│   ├── documents/         upload-form, document-library, auto-refresh, delete-button
+│   ├── documents/         upload-form, document-library, auto-refresh, delete-button, extract-facts
 │   ├── search/            result-card (page citation, similarity)
-│   └── chat/              chat-thread (streaming client), answer-markdown, conversation-nav/buttons
+│   └── chat/              chat-thread (streaming client, RAG/Agent switch), agent-trace, answer-markdown, conversation-nav/buttons
 └── lib/
     ├── env.server.ts      server-only env parsing (lazy, validated)
     ├── format.ts          bytes, timestamps, page labels, failure messages
@@ -280,5 +318,5 @@ offline wire-format contract tests.
 
 ## Planned (not implemented)
 
-LangGraph agents and MCP/FastMCP tools (M3), Langfuse tracing and RAGAS evaluation (M4),
-authentication, a durable job queue and containerised API/web (M5).
+MCP/FastMCP tool server, Langfuse tracing and RAGAS evaluation (M4); authentication, a
+durable job queue and containerised API/web (M5).

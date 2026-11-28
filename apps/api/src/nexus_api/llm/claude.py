@@ -110,12 +110,14 @@ class ClaudeAnswerGenerator:
             "AsyncGenerator[AIMessageChunk, None]",
             self._model.astream(messages, max_tokens=request.max_output_tokens),
         )
+        received = False
         try:
             # aclosing: when our consumer is cancelled (client disconnect), the
             # LangChain stream and with it the HTTP response are closed at once, so
             # no further tokens are generated or billed.
             async with aclosing(stream):
                 async for chunk in stream:
+                    received = True
                     for event in _content_events(chunk):
                         yield event
                     metadata = chunk.response_metadata
@@ -129,7 +131,7 @@ class ClaudeAnswerGenerator:
                     if chunk.usage_metadata:
                         usage = _token_usage(chunk.usage_metadata)
         except anthropic.APIError as exc:
-            raise _map_error(exc) from exc
+            raise map_upstream_error(exc, received=received) from exc
         yield Completed(
             stop_reason=stop_reason, usage=usage, model=model, stop_category=stop_category
         )
@@ -152,6 +154,9 @@ def _content_events(chunk: AIMessageChunk) -> list[GenerationEvent]:
                             search_result_index=int(citation["search_result_index"]),
                             start_block_index=int(citation["start_block_index"]),
                             end_block_index=int(citation["end_block_index"]),
+                            source=str(citation["source"])
+                            if isinstance(citation.get("source"), str)
+                            else None,
                         )
                     )
                 except (KeyError, TypeError, ValueError):
@@ -193,6 +198,16 @@ def _error_type(exc: anthropic.APIError) -> str | None:
         if isinstance(error, dict) and isinstance(error.get("type"), str):
             return str(error["type"])
     return None
+
+
+def map_upstream_error(exc: anthropic.APIError, *, received: bool) -> GenerationError:
+    """``_map_error`` plus billing: an HTTP error response before any stream event means
+    the request was rejected and not billed. Timeouts and connection errors may have
+    reached the model, so they stay billed (conservative)."""
+    error = _map_error(exc)
+    if not received and isinstance(exc, anthropic.APIStatusError):
+        error.billed = False
+    return error
 
 
 def _map_error(exc: anthropic.APIError) -> GenerationError:

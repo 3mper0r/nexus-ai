@@ -206,7 +206,13 @@ async def test_stream_is_translated_into_text_citations_and_usage(
     completed = events[-1]
     assert [(t.text, t.block) for t in texts] == [("Short answer. ", 1), ("Three years.", 2)]
     assert citations == [
-        CitationRef(block=2, search_result_index=0, start_block_index=1, end_block_index=2)
+        CitationRef(
+            block=2,
+            search_result_index=0,
+            start_block_index=1,
+            end_block_index=2,
+            source="nexus://documents/a",
+        )
     ]
     assert isinstance(completed, Completed)
     assert completed.stop_reason == "end_turn"
@@ -300,6 +306,7 @@ async def test_error_inside_a_started_stream_is_retryable(make_settings: Setting
 
     assert excinfo.value.code == "llm_unavailable"
     assert excinfo.value.retryable
+    assert excinfo.value.billed, "tokens were generated before the error"
     assert [e.text for e in received if isinstance(e, TextDelta)] == ["Short answer. "], (
         "partial text arrives first"
     )
@@ -349,3 +356,20 @@ async def test_cancelling_the_consumer_closes_the_upstream_response(
 def test_requires_an_api_key(make_settings: SettingsFactory) -> None:
     with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
         ClaudeAnswerGenerator(make_settings())
+
+
+async def test_rejected_requests_are_not_billed_but_mid_stream_errors_are(
+    make_settings: SettingsFactory,
+) -> None:
+    """Audit A2: an HTTP error before streaming is not billed (reservation released);
+    an error inside a started stream is (reservation kept)."""
+
+    def rejected(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            529, json={"type": "error", "error": {"type": "overloaded_error", "message": "x"}}
+        )
+
+    generator = _generator(make_settings, rejected)
+    with pytest.raises(GenerationError) as before:
+        await _collect(generator.stream(REQUEST))
+    assert before.value.billed is False

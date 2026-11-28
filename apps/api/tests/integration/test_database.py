@@ -68,7 +68,7 @@ async def test_migrations_are_at_head(engine: AsyncEngine, migrated_settings: Se
         result = await connection.execute(text("SELECT version_num FROM alembic_version"))
         current = result.scalar()
 
-    assert head == "0004"
+    assert head == "0005"
     assert current == head
 
 

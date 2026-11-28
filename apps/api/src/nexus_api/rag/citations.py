@@ -19,8 +19,8 @@ from dataclasses import dataclass
 
 import structlog
 
-from nexus_api.llm.generator import CitationRef
-from nexus_api.rag.context import ContextDocument
+from nexus_api.llm.generator import CitationRef, TextDelta
+from nexus_api.rag.context import SOURCE_PREFIX, ContextDocument
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -71,6 +71,9 @@ class CitationResolver:
             self._drop(ref, "unknown search result")
             return None
         document = self._documents[ref.search_result_index]
+        if ref.source is not None and ref.source != f"{SOURCE_PREFIX}{document.document_id}":
+            self._drop(ref, "source does not match the search result at this index")
+            return None
         if not 0 <= ref.start_block_index < ref.end_block_index <= len(document.passages):
             self._drop(ref, "block range outside the search result")
             return None
@@ -96,6 +99,59 @@ class CitationResolver:
             start=ref.start_block_index,
             end=ref.end_block_index,
         )
+
+
+StreamEvent = tuple[str, dict[str, object]]  # ("delta" | "citation", payload)
+
+
+class CitationStream:
+    """Turns one model turn's ``TextDelta``/``CitationRef`` events into answer events.
+
+    The API attaches citations to whole text blocks, so a block's markers
+    (``[n](#cite-n)``) are emitted when the block ends: when a different block starts,
+    or at ``close()``. Valid citations get a number from the shared resolver (stable
+    across the turns of an agent run); a citation is announced once, when it is new.
+    """
+
+    def __init__(self, resolver: CitationResolver) -> None:
+        self.resolver = resolver
+        self._parts: list[str] = []
+        self._pending: list[int] = []
+        self._block: int | None = None
+        self.cited: set[int] = set()  # numbers cited in this turn
+
+    @property
+    def text(self) -> str:
+        return "".join(self._parts)
+
+    def feed(self, item: TextDelta | CitationRef) -> list[StreamEvent]:
+        events: list[StreamEvent] = []
+        if self._block is not None and item.block != self._block:
+            events.extend(self._close_block())
+        self._block = item.block
+        if isinstance(item, TextDelta):
+            self._parts.append(item.text)
+            events.append(("delta", {"text": item.text}))
+            return events
+        resolved = self.resolver.resolve(item)
+        if resolved is not None:
+            citation, is_new = resolved
+            self._pending.append(citation.number)
+            self.cited.add(citation.number)
+            if is_new:
+                events.append(("citation", citation.as_json()))
+        return events
+
+    def close(self) -> list[StreamEvent]:
+        return self._close_block()
+
+    def _close_block(self) -> list[StreamEvent]:
+        markers = "".join(marker(n) for n in dict.fromkeys(self._pending))
+        self._pending.clear()
+        if not markers:
+            return []
+        self._parts.append(markers)
+        return [("delta", {"text": markers})]
 
 
 def marker(number: int) -> str:

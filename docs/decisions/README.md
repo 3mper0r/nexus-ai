@@ -26,3 +26,7 @@ Status values: Proposed · Accepted · Superseded.
 | [0019](0019-streaming-cancellation-and-transactions.md) | SSE streaming, cancellation and transaction boundaries | Accepted |
 | [0020](0020-token-and-cost-controls.md) | Token and cost controls with race-free budget enforcement | Accepted |
 | [0021](0021-chat-ui-markdown-and-error-model.md) | Chat UI, safe Markdown and the error model | Accepted |
+| [0022](0022-agent-orchestration-with-langgraph.md) | Agent orchestration with an explicit LangGraph `StateGraph` | Accepted |
+| [0023](0023-agent-tools-limits-and-security.md) | Agent tools, execution limits and security | Accepted |
+| [0024](0024-agent-run-persistence-and-accounting.md) | Agent run persistence and per-call accounting | Accepted |
+| [0025](0025-structured-extraction.md) | Structured extraction with validated page provenance | Accepted |

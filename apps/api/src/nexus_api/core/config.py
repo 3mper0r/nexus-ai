@@ -107,6 +107,22 @@ class Settings(BaseSettings):
     rag_context_char_budget: int = Field(default=24_000, ge=1_000, le=200_000)
     rag_history_turns: int = Field(default=4, ge=0, le=20)
 
+    # --- Agent mode (M3, ADR 0023): hard limits per run, enforced before every step.
+    agent_effort: LlmEffort = "medium"
+    agent_max_model_calls: int = Field(default=6, ge=1, le=20)
+    agent_max_tool_calls: int = Field(default=10, ge=0, le=50)
+    agent_max_parallel_tools: int = Field(default=3, ge=1, le=10)
+    agent_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
+    agent_run_budget_usd: float = Field(default=0.15, gt=0, le=100)
+    agent_max_concurrent_runs: int = Field(default=2, ge=1, le=16)
+    agent_max_tool_result_chars: int = Field(default=40_000, ge=1_000, le=400_000)
+    agent_tool_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    agent_max_output_tokens: int = Field(default=2048, ge=256, le=64_000)
+
+    # --- Structured extraction (M3, ADR 0025)
+    extract_context_char_budget: int = Field(default=24_000, ge=1_000, le=200_000)
+    extract_max_output_tokens: int = Field(default=2048, ge=256, le=16_000)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_cors_origins(cls, value: object) -> object:

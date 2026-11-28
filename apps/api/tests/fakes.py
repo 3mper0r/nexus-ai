@@ -14,12 +14,16 @@ import hashlib
 import io
 import re
 import threading
+import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
+from langchain_core.messages import AIMessage, BaseMessage
 from pypdf import PdfReader, PdfWriter
 
+from nexus_api.agent.model import ModelTurn
 from nexus_api.embeddings.base import EMBEDDING_DIMENSION, FloatMatrix, TokenSpan
 from nexus_api.llm.generator import (
     CitationRef,
@@ -210,3 +214,100 @@ def cited_answer(request: GenerationRequest) -> list[GenerationEvent | Exception
         ),
     ]
     return events
+
+
+# --- agent mode (M3) ---------------------------------------------------------------------
+
+AgentScript = Callable[
+    [int, list[BaseMessage], str], list["TextDelta | CitationRef | ModelTurn | Exception"]
+]
+
+
+def agent_turn(
+    text: str = "",
+    *,
+    tool_calls: list[tuple[str, dict[str, object]]] | None = None,
+    citations: list[CitationRef] | None = None,
+    stop_reason: str | None = None,
+    usage: TokenUsage | None = None,
+) -> list[TextDelta | CitationRef | ModelTurn | Exception]:
+    """One scripted model turn: text (block 0), then citations, then the ``ModelTurn``."""
+    calls = [
+        {"name": name, "args": args, "id": f"toolu_{uuid.uuid4().hex[:12]}", "type": "tool_call"}
+        for name, args in (tool_calls or [])
+    ]
+    events: list[TextDelta | CitationRef | ModelTurn | Exception] = []
+    if text:
+        events.append(TextDelta(text=text, block=0))
+    events.extend(citations or [])
+    content: list[str | dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+    content += [
+        {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["args"]} for c in calls
+    ]
+    events.append(
+        ModelTurn(
+            message=AIMessage(content=content, tool_calls=calls),
+            usage=usage or TokenUsage(input_uncached=1000, cache_read=500, output=100),
+            stop_reason=stop_reason or ("tool_use" if calls else "end_turn"),
+            model="claude-sonnet-5-5",
+        )
+    )
+    return events
+
+
+@dataclass
+class ScriptedAgentModel:
+    """An ``AgentModel`` replaying ``script(call_index, messages, tool_choice)``.
+
+    Records every call (messages and tool_choice). ``hold`` (optional) is awaited after
+    the first event of call ``hold_on_call``, to keep a run open for cancellation tests.
+    """
+
+    script: AgentScript
+    hold: asyncio.Event | None = None
+    hold_on_call: int = 0
+    calls: list[tuple[list[BaseMessage], str]] = field(default_factory=list)
+    closed_early: int = 0
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def model_name(self) -> str:
+        return "claude-sonnet-5-5"
+
+    async def stream(
+        self, messages: Sequence[BaseMessage], *, tool_choice: str
+    ) -> AsyncIterator[TextDelta | CitationRef | ModelTurn]:
+        index = len(self.calls)
+        self.calls.append((list(messages), tool_choice))
+        finished = False
+        try:
+            for position, item in enumerate(self.script(index, list(messages), tool_choice)):
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+                if position == 0 and index == self.hold_on_call:
+                    self.started.set()
+                    if self.hold is not None:
+                        await self.hold.wait()
+            finished = True
+        finally:
+            if not finished:
+                self.closed_early += 1
+
+
+@dataclass
+class ScriptedExtractor:
+    """An ``Extractor`` returning a fixed reply (or raising), recording its inputs."""
+
+    reply: Any  # ExtractorReply | Exception
+    documents: list[str] = field(default_factory=list)
+
+    @property
+    def model_name(self) -> str:
+        return "claude-sonnet-5-5"
+
+    async def extract(self, system: str, document: str) -> Any:
+        self.documents.append(document)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply

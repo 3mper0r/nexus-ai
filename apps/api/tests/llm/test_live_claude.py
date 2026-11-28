@@ -14,16 +14,11 @@ usage is never reported. ``LLM_TEST_REPORT=<path>`` writes the ledger as JSON.
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import time
-from collections.abc import AsyncIterator, Iterator
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from collections.abc import AsyncIterator
 
 import anthropic
 import pytest
-from pydantic import SecretStr
 
 from nexus_api.core.config import Settings
 from nexus_api.llm.claude import ClaudeAnswerGenerator
@@ -38,6 +33,7 @@ from nexus_api.llm.generator import (
 )
 from nexus_api.llm.pricing import cost_usd, reservation_usd
 from nexus_api.rag.prompt import SYSTEM_PROMPT, prompt_chars
+from tests.llm.conftest import LEDGER, MAX_OUTPUT_TOKENS, LedgerEntry, current_test
 
 pytestmark = pytest.mark.llm
 
@@ -53,75 +49,6 @@ HANDBOOK = SourceDocument(
 )
 
 
-MAX_OUTPUT_TOKENS = 1024
-
-
-@dataclass
-class LedgerEntry:
-    test: str
-    stop_reason: str | None
-    input_uncached: int
-    cache_creation: int
-    cache_read: int
-    output: int
-    cost_usd: float
-    estimated: bool
-    ttft_s: float | None
-    total_s: float
-    excerpt: str = ""
-
-
-LEDGER: list[LedgerEntry] = []
-
-
-def _budget_cap() -> float:
-    return float(os.environ.get("LLM_TEST_BUDGET_USD", "0.50"))
-
-
-def _spent() -> float:
-    return sum(entry.cost_usd for entry in LEDGER)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _ledger_report() -> Iterator[None]:
-    yield
-    report = os.environ.get("LLM_TEST_REPORT")
-    if report:
-        Path(report).write_text(
-            json.dumps(
-                {"total_usd": round(_spent(), 6), "requests": [asdict(e) for e in LEDGER]},
-                indent=2,
-            )
-        )
-
-
-@pytest.fixture(autouse=True)
-def _budget_guard(request: pytest.FixtureRequest) -> None:
-    worst_next = 2 * reservation_usd(
-        "claude-sonnet-5-5", prompt_chars=8_000, max_output_tokens=MAX_OUTPUT_TOKENS
-    )
-    if _spent() + worst_next > _budget_cap():
-        pytest.fail(
-            f"live-test budget: spent ${_spent():.4f}, next test may cost up to "
-            f"${worst_next:.4f}, cap ${_budget_cap():.2f}",
-            pytrace=False,
-        )
-
-
-@pytest.fixture(scope="module")
-def settings(live_anthropic_api_key: str | None) -> Settings:
-    try:
-        key = SecretStr(live_anthropic_api_key) if live_anthropic_api_key else None
-        settings = Settings(anthropic_api_key=key)
-    except Exception as exc:  # missing DB password etc. when run outside make
-        pytest.fail(f"Settings could not be loaded: {exc}", pytrace=False)
-    if not settings.llm_configured:
-        pytest.fail(
-            "ANTHROPIC_API_KEY is not set: live tests were selected (-m llm).", pytrace=False
-        )
-    return settings
-
-
 def _request(
     question: str, sources: list[SourceDocument], history: list[HistoryTurn] | None = None
 ) -> GenerationRequest:
@@ -132,10 +59,6 @@ def _request(
         question=question,
         max_output_tokens=MAX_OUTPUT_TOKENS,
     )
-
-
-def _current_test() -> str:
-    return os.environ.get("PYTEST_CURRENT_TEST", "?").split(" ")[0].rsplit("::", 1)[-1]
 
 
 @pytest.fixture(scope="module")
@@ -167,7 +90,7 @@ async def _run(
     usage = completed.usage
     LEDGER.append(
         LedgerEntry(
-            test=_current_test(),
+            test=current_test(),
             stop_reason=completed.stop_reason,
             input_uncached=usage.input_uncached,
             cache_creation=usage.cache_creation,
@@ -286,7 +209,7 @@ async def test_cancellation_stops_the_stream_promptly(
     # Usage of a cancelled stream is never reported: book the worst case.
     LEDGER.append(
         LedgerEntry(
-            test=_current_test(),
+            test=current_test(),
             stop_reason="cancelled",
             input_uncached=0,
             cache_creation=0,
