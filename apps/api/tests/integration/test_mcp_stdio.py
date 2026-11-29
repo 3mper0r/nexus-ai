@@ -25,7 +25,7 @@ from nexus_api.core.config import Settings
 from nexus_api.embeddings.base import Embedder
 from nexus_api.llm.generator import CitationRef
 from nexus_api.mcp.client import McpToolExecutor
-from tests.conftest import wait_until
+from tests.conftest import TEST_USER_ID, wait_until
 from tests.fakes import ScriptedAgentModel, agent_turn
 from tests.integration.harness import (
     ask_sse,
@@ -167,6 +167,7 @@ async def test_cancelled_stdio_call_leaves_the_session_usable_and_exits_cleanly(
                 executor.execute(
                     SearchDocumentsInput(query="glaciers", document_ids=None, top_k=3),
                     char_budget=4_000,
+                    owner_id=TEST_USER_ID,
                 )
             )
             await asyncio.sleep(0.002)
@@ -178,6 +179,7 @@ async def test_cancelled_stdio_call_leaves_the_session_usable_and_exits_cleanly(
         outcome = await executor.execute(
             ReadPagesInput(document_id=uuid.UUID(document_id), page_start=2, page_end=2),
             char_budget=4_000,
+            owner_id=TEST_USER_ID,
         )
         assert not outcome.is_error, outcome.content
         assert [p.page for d in outcome.evidence for p in d.passages] == [2]

@@ -37,3 +37,6 @@ apps/web/AGENTS.md
 
 # Evaluation results (M4): summaries go into the milestone report
 eval/results/
+
+# security_mutants.py crash-safe backups (restored on the next run)
+apps/api/.mutation-backup/

@@ -16,6 +16,7 @@ from nexus_api.agent.model import AgentModel, ClaudeAgentModel
 from nexus_api.agent.service import AgentService
 from nexus_api.agent.tools import TOOL_SCHEMAS, DatabaseToolExecutor, ToolExecutor
 from nexus_api.api.v1.router import router as api_v1_router
+from nexus_api.auth.service import AuthService
 from nexus_api.core.body_limit import BodySizeLimitMiddleware
 from nexus_api.core.config import Settings
 from nexus_api.core.errors import register_exception_handlers
@@ -72,6 +73,7 @@ def create_app(
         app.state.engine = engine
         sessionmaker = create_sessionmaker(engine)
         app.state.sessionmaker = sessionmaker
+        app.state.auth_service = AuthService(sessionmaker, settings)
         tracer = tracing if tracing is not None else Tracing(settings)
         app.state.tracing = tracer
         if embedder is not None:

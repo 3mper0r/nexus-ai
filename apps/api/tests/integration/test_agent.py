@@ -27,7 +27,7 @@ from nexus_api.agent.tools import (
 from nexus_api.api.v1.conversations import answer_response
 from nexus_api.core.config import Settings
 from nexus_api.llm.generator import CitationRef, GenerationError
-from tests.conftest import wait_until
+from tests.conftest import TEST_USER_ID, wait_until
 from tests.fakes import ScriptedAgentModel, agent_turn
 from tests.integration.harness import (
     Event,
@@ -259,7 +259,7 @@ class _BrokenExecutor:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         self.calls.append(type(call).__name__)
         if isinstance(call, SearchDocumentsInput):
             raise RuntimeError("database exploded")
@@ -306,9 +306,11 @@ class _CountingExecutor:
         self.inner = inner
         self.count = 0
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         self.count += 1
-        outcome: ToolOutcome = await self.inner.execute(call, char_budget=char_budget)
+        outcome: ToolOutcome = await self.inner.execute(
+            call, char_budget=char_budget, owner_id=owner_id
+        )
         return outcome
 
 
@@ -525,7 +527,7 @@ async def test_response_that_never_starts_releases_everything(
     async with serve(None, agent_model=model) as (app, client):
         conversation_id = await new_conversation(client)
         agent = app.state.agent_service
-        prepared = await agent.prepare(uuid.UUID(conversation_id), "Q?")
+        prepared = await agent.prepare(uuid.UUID(conversation_id), "Q?", owner_id=TEST_USER_ID)
 
         async def send(message: MutableMapping[str, Any]) -> None:
             raise OSError("client went away")
@@ -552,7 +554,8 @@ async def test_startup_marks_running_agent_runs_interrupted(
     conversation_id, message_id, run_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     await fetch_value(
         migrated_settings,
-        "WITH c AS (INSERT INTO conversations (id, title) VALUES ($1, 'Crashed') RETURNING id)"
+        "WITH c AS (INSERT INTO conversations (id, owner_id, title) VALUES ($1, "
+        "'00000000-0000-4000-8000-00000000a11c', 'Crashed') RETURNING id)"
         " INSERT INTO messages (id, conversation_id, role, mode, content, status, citations,"
         " retrieved) SELECT $2, id, 'assistant', 'agent', '', 'streaming', '[]', '[]' FROM c",
         conversation_id,
@@ -646,7 +649,7 @@ class _HalfSlowExecutor:
         self.listed = asyncio.Event()
         self.searching = asyncio.Event()
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         if isinstance(call, SearchDocumentsInput):
             self.searching.set()
             await asyncio.sleep(60)

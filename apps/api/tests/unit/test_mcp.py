@@ -24,10 +24,13 @@ from nexus_api.mcp.client import (
     child_environment,
     schema_hash,
 )
-from nexus_api.mcp.server import build_server
+from nexus_api.mcp.server import McpScope, build_server
 from nexus_api.rag.context import ContextDocument, Passage
 
 DOC = uuid.uuid4()
+OWNER = uuid.uuid4()
+EXTERNAL = McpScope.external(OWNER)  # a desktop client acting as OWNER
+DELEGATED = McpScope.delegated()  # the API's child: the owner arrives per call in _meta
 
 
 def _doc(*texts: str) -> ContextDocument:
@@ -43,12 +46,14 @@ class FakeExecutor:
 
     def __init__(self, *, fail: bool = False, hang: asyncio.Event | None = None) -> None:
         self.calls: list[tuple[_Input, int]] = []
+        self.owners: list[uuid.UUID] = []
         self.fail = fail
         self.hang = hang
         self.cancelled = False
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         self.calls.append((call, char_budget))
+        self.owners.append(owner_id)
         if self.fail:
             raise RuntimeError("secret internal path /srv/db")
         if self.hang is not None and isinstance(call, SearchDocumentsInput):
@@ -72,7 +77,7 @@ async def _server_tools(server: FastMCP) -> dict[str, Any]:
 
 
 async def test_published_schemas_match_the_pinned_allowlist() -> None:
-    tools = await _server_tools(build_server(FakeExecutor(), max_result_chars=1000))
+    tools = await _server_tools(build_server(FakeExecutor(), max_result_chars=1000, scope=EXTERNAL))
 
     assert set(tools) == set(PINNED_SCHEMA_HASHES)
     for name, tool in tools.items():
@@ -84,7 +89,7 @@ async def test_published_schemas_match_the_pinned_allowlist() -> None:
 
 async def test_server_reuses_the_agents_validation_and_masks_internal_errors() -> None:
     executor = FakeExecutor()
-    async with Client(build_server(executor, max_result_chars=1000)) as client:
+    async with Client(build_server(executor, max_result_chars=1000, scope=EXTERNAL)) as client:
         too_many_pages = await client.call_tool(
             "read_pages",
             {"document_id": str(DOC), "page_start": 1, "page_end": 9},
@@ -94,7 +99,9 @@ async def test_server_reuses_the_agents_validation_and_masks_internal_errors() -
             "search_documents", {"query": "x", "secret": 1}, raise_on_error=False
         )
         ok = await client.call_tool("search_documents", {"query": "  leave  "})
-    async with Client(build_server(FakeExecutor(fail=True), max_result_chars=1000)) as client:
+    async with Client(
+        build_server(FakeExecutor(fail=True), max_result_chars=1000, scope=EXTERNAL)
+    ) as client:
         broken = await client.call_tool("list_documents", {}, raise_on_error=False)
 
     assert too_many_pages.is_error
@@ -110,7 +117,9 @@ async def test_server_reuses_the_agents_validation_and_masks_internal_errors() -
 
 
 async def test_resources_list_documents_and_read_a_page() -> None:
-    async with Client(build_server(FakeExecutor(), max_result_chars=1000)) as client:
+    async with Client(
+        build_server(FakeExecutor(), max_result_chars=1000, scope=EXTERNAL)
+    ) as client:
         listed = await client.read_resource("nexus://documents")
         page = await client.read_resource(f"nexus://documents/{DOC}/pages/2")
         templates = [t.uri_template for t in await client.list_resource_templates()]
@@ -121,12 +130,14 @@ async def test_resources_list_documents_and_read_a_page() -> None:
 
 
 async def test_client_rebuilds_citable_evidence_within_the_grant() -> None:
-    server = build_server(FakeExecutor(), max_result_chars=1000)
+    server = build_server(FakeExecutor(), max_result_chars=1000, scope=DELEGATED)
     executor = McpToolExecutor.in_memory(server)
     await executor.start()
     try:
-        outcome = await executor.execute(SearchDocumentsInput(query="leave"), char_budget=20)
-        listing = await executor.execute(ListDocumentsInput(), char_budget=1000)
+        outcome = await executor.execute(
+            SearchDocumentsInput(query="leave"), char_budget=20, owner_id=OWNER
+        )
+        listing = await executor.execute(ListDocumentsInput(), char_budget=1000, owner_id=OWNER)
     finally:
         await executor.aclose()
 
@@ -139,15 +150,19 @@ async def test_client_rebuilds_citable_evidence_within_the_grant() -> None:
 
 
 async def test_changed_or_missing_tool_schemas_are_refused() -> None:
-    server = build_server(FakeExecutor(), max_result_chars=1000)
+    server = build_server(FakeExecutor(), max_result_chars=1000, scope=EXTERNAL)
     pinned = dict(PINNED_SCHEMA_HASHES, read_pages="0" * 64)
     executor = McpToolExecutor.in_memory(server, pinned=pinned)
     await executor.start()
     try:
         refused = await executor.execute(
-            ReadPagesInput(document_id=DOC, page_start=1, page_end=1), char_budget=1000
+            ReadPagesInput(document_id=DOC, page_start=1, page_end=1),
+            char_budget=1000,
+            owner_id=OWNER,
         )
-        allowed = await executor.execute(SearchDocumentsInput(query="x"), char_budget=1000)
+        allowed = await executor.execute(
+            SearchDocumentsInput(query="x"), char_budget=1000, owner_id=OWNER
+        )
     finally:
         await executor.aclose()
 
@@ -171,7 +186,9 @@ async def test_invalid_structured_output_from_a_server_is_rejected() -> None:
     executor = McpToolExecutor.in_memory(rogue, pinned=pinned)
     await executor.start()
     try:
-        outcome = await executor.execute(SearchDocumentsInput(query="x"), char_budget=1000)
+        outcome = await executor.execute(
+            SearchDocumentsInput(query="x"), char_budget=1000, owner_id=OWNER
+        )
     finally:
         await executor.aclose()
 
@@ -183,11 +200,13 @@ async def test_invalid_structured_output_from_a_server_is_rejected() -> None:
 async def test_cancelling_a_call_cancels_the_server_side_tool() -> None:
     hang = asyncio.Event()
     backend = FakeExecutor(hang=hang)
-    executor = McpToolExecutor.in_memory(build_server(backend, max_result_chars=1000))
+    executor = McpToolExecutor.in_memory(
+        build_server(backend, max_result_chars=1000, scope=DELEGATED)
+    )
     await executor.start()
     try:
         task = asyncio.create_task(
-            executor.execute(SearchDocumentsInput(query="slow"), char_budget=1000)
+            executor.execute(SearchDocumentsInput(query="slow"), char_budget=1000, owner_id=OWNER)
         )
         await asyncio.wait_for(hang.wait(), 5)
         task.cancel()
@@ -197,7 +216,9 @@ async def test_cancelling_a_call_cancels_the_server_side_tool() -> None:
             if backend.cancelled:
                 break
             await asyncio.sleep(0.02)
-        still_usable = await executor.execute(ListDocumentsInput(), char_budget=1000)
+        still_usable = await executor.execute(
+            ListDocumentsInput(), char_budget=1000, owner_id=OWNER
+        )
     finally:
         await executor.aclose()
 
@@ -211,7 +232,9 @@ async def test_unreachable_server_leaves_the_backend_unavailable_not_crashed() -
     transport = StdioTransport(command="/nonexistent/python", args=[], keep_alive=False)
     executor = McpToolExecutor(Client(transport), call_timeout_seconds=1)
     await executor.start()
-    outcome = await executor.execute(SearchDocumentsInput(query="x"), char_budget=100)
+    outcome = await executor.execute(
+        SearchDocumentsInput(query="x"), char_budget=100, owner_id=OWNER
+    )
     await executor.aclose()
 
     assert not executor.available
@@ -253,3 +276,66 @@ def test_stdio_child_uses_the_parents_database_settings(make_settings: Any) -> N
     assert "LANGFUSE_SECRET_KEY" not in env
     transport = McpToolExecutor.stdio(settings)._client.transport
     assert (transport.env or {})["POSTGRES_DB"] == "nexus_test"
+
+
+# --- M5: access boundary (ADR 0033) ----------------------------------------------------
+
+
+async def test_delegated_server_refuses_calls_without_an_owner() -> None:
+    executor = FakeExecutor()
+    async with Client(build_server(executor, max_result_chars=1000, scope=DELEGATED)) as client:
+        missing = await client.call_tool("list_documents", {}, raise_on_error=False)
+        garbage = await client.call_tool(
+            "list_documents", {}, raise_on_error=False, meta={"nexus/owner": "not-a-uuid"}
+        )
+        smuggled = await client.call_tool(
+            "list_documents",
+            {"filename_contains": None, "owner_id": str(OWNER)},
+            raise_on_error=False,
+        )
+        resource = None
+        try:
+            await client.read_resource("nexus://documents")
+        except Exception as exc:  # resources are not served in delegated mode
+            resource = exc
+    assert missing.is_error
+    assert garbage.is_error
+    assert smuggled.is_error, "the owner can never be a tool argument"
+    assert resource is not None
+    assert executor.calls == [], "nothing ran without a trusted owner"
+
+
+async def test_delegated_owner_comes_only_from_request_metadata() -> None:
+    executor = FakeExecutor()
+    other = uuid.uuid4()
+    async with Client(build_server(executor, max_result_chars=1000, scope=DELEGATED)) as client:
+        await client.call_tool("list_documents", {}, meta={"nexus/owner": str(other)})
+    assert executor.owners == [other]
+
+
+async def test_external_server_always_acts_as_its_configured_user() -> None:
+    executor = FakeExecutor()
+    async with Client(build_server(executor, max_result_chars=1000, scope=EXTERNAL)) as client:
+        await client.call_tool("list_documents", {}, meta={"nexus/owner": str(uuid.uuid4())})
+        await client.read_resource("nexus://documents")
+    assert executor.owners == [OWNER, OWNER], "a client cannot switch the user"
+
+
+async def test_the_api_client_sends_the_runs_owner() -> None:
+    backend = FakeExecutor()
+    executor = McpToolExecutor.in_memory(
+        build_server(backend, max_result_chars=1000, scope=DELEGATED)
+    )
+    await executor.start()
+    try:
+        await executor.execute(ListDocumentsInput(), char_budget=1000, owner_id=OWNER)
+    finally:
+        await executor.aclose()
+    assert backend.owners == [OWNER]
+
+
+def test_the_api_spawns_its_child_in_delegated_mode(make_settings: Any) -> None:
+    env = McpToolExecutor.stdio(make_settings(nexus_mcp_user="x@example.com"))._client.transport.env
+    assert env is not None
+    assert env["NEXUS_MCP_MODE"] == "delegated"
+    assert "NEXUS_MCP_USER" not in env

@@ -6,6 +6,7 @@ import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, use
 
 import { AgentTrace } from "@/components/chat/agent-trace";
 import { AnswerMarkdown } from "@/components/chat/answer-markdown";
+import { useSession } from "@/components/session-provider";
 import {
   type AgentLimits,
   type AgentRun,
@@ -68,6 +69,7 @@ function placeholderMessage(role: "user" | "assistant", mode: AnswerMode, conten
 
 export function ChatThread({ conversationId, initialMessages, configured, agentLimits }: Props) {
   const router = useRouter();
+  const { csrf } = useSession();
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [mode, setMode] = useState<AnswerMode>("rag");
   const [question, setQuestion] = useState("");
@@ -133,7 +135,9 @@ export function ChatThread({ conversationId, initialMessages, configured, agentL
     try {
       response = await fetch(`/api/conversations/${conversationId}/messages`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // The session's CSRF token (rendered by the server): the proxy forwards it and
+        // the API rejects the request without it (M5).
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: JSON.stringify({ content: text, mode: askMode }),
         signal: controller.signal,
       });

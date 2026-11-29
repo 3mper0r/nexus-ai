@@ -35,3 +35,8 @@ Status values: Proposed · Accepted · Superseded.
 | [0028](0028-tracing-with-langfuse.md) | Tracing with self-hosted Langfuse: off by default, metadata only, never fatal | Accepted |
 | [0029](0029-evaluation-dataset-and-metrics.md) | Evaluation dataset and deterministic metrics | Accepted |
 | [0030](0030-evaluation-cost-control-and-ci.md) | Answer evaluation with RAGAS: one hard cap, a guarded judge, outside CI | Accepted |
+| [0031](0031-authentication-and-sessions.md) | Accounts, server-side sessions and CSRF, owned by the API | Accepted |
+| [0032](0032-ownership-and-authorization.md) | Per-user ownership enforced in services and SQL; per-user daily budget | Accepted |
+| [0033](0033-mcp-access-boundary.md) | MCP access boundary: one user per external server, owner per call when delegated | Accepted |
+| [0034](0034-existing-data-migration.md) | Existing data goes to a bootstrap owner without credentials | Accepted |
+| [0035](0035-product-ui-and-accessibility.md) | One workspace, a small component set, WCAG 2.2 AA with automated and manual checks | Accepted |

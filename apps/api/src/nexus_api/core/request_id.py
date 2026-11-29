@@ -86,4 +86,6 @@ class RequestIdMiddleware:
                 status_code=status_code,
                 duration_ms=round((time.perf_counter() - start) * 1000, 2),
             )
-            structlog.contextvars.unbind_contextvars("request_id")
+            # user_id is bound by the session check (M5); never let it leak into the next
+            # request handled by this task.
+            structlog.contextvars.unbind_contextvars("request_id", "user_id")

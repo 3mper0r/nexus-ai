@@ -1,4 +1,5 @@
 import { getServerEnv } from "@/lib/env.server";
+import { getSessionToken } from "@/lib/session.server";
 
 /**
  * Streaming proxy: browser -> Next.js server -> NEXUS API (ADR 0019).
@@ -8,8 +9,11 @@ import { getServerEnv } from "@/lib/env.server";
  * the upstream connection and the API stops generating (no further tokens billed).
  *
  * Route Handlers do not get Server Actions' built-in CSRF check, so this handler
- * requires a JSON body and a same-origin Origin header: a cross-site page cannot
- * make the browser spend the API budget.
+ * requires a JSON body and a same-origin Origin header, and (M5) forwards the
+ * X-CSRF-Token header the page sent: the API compares it with the session's token.
+ * A cross-site page cannot read that token, so it cannot make the browser spend the
+ * API budget. The session token comes from the HttpOnly cookie and goes upstream as
+ * a Bearer token; it is never logged or returned.
  */
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,6 +69,13 @@ export async function POST(request: Request, ctx: RouteContext<"/api/conversatio
     return error(422, "validation_error", "Invalid document scope.");
   }
 
+  const sessionToken = await getSessionToken();
+  if (!sessionToken) return error(401, "not_authenticated", "Sign in to continue.");
+  const csrf = request.headers.get("x-csrf-token") ?? "";
+  if (!csrf || csrf.length > 128) {
+    return error(403, "csrf_failed", "The request could not be verified. Reload the page and try again.");
+  }
+
   const { apiBaseUrl } = getServerEnv();
   let upstream: Response;
   try {
@@ -76,6 +87,8 @@ export async function POST(request: Request, ctx: RouteContext<"/api/conversatio
         "Content-Type": "application/json",
         Accept: "text/event-stream",
         "X-Request-ID": `web-${crypto.randomUUID()}`,
+        Authorization: `Bearer ${sessionToken}`,
+        "X-CSRF-Token": csrf,
       },
       body: JSON.stringify({ content, document_ids: documentIds ?? null, mode }),
     });

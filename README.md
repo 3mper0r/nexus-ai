@@ -2,7 +2,7 @@
 
 An AI engineering platform built as a production-quality portfolio project.
 
-> **Status: Milestone 4 (MCP, tracing, evaluation).** PDFs are ingested and embedded
+> **Status: Milestone 5 (accounts, isolation, workspace).** PDFs are ingested and embedded
 > locally (M1). In `/chat`, **RAG mode** answers from one retrieval pass and **Agent mode**
 > researches with three read-only tools (search, list documents, read pages) in a bounded
 > LangGraph loop. Both answer **only from retrieved passages**, streamed live, with every
@@ -11,14 +11,19 @@ An AI engineering platform built as a production-quality portfolio project.
 > M4: the library as an **MCP server** for Claude Desktop and Claude Code (stdio,
 > read-only), optional **Langfuse tracing** (local, off by default, metadata only) and an
 > **evaluation suite** (free retrieval metrics in CI, capped paid answer evaluation with
-> RAGAS). No authentication yet.
+> RAGAS). New in M5: **accounts** (email and password, server-side sessions, CSRF
+> protection), **per-user isolation** of documents, search, conversations, agent tools,
+> extraction, MCP and spend (with a per-user daily cap), and one cohesive, accessible
+> **workspace** UI.
 
 > **Privacy:** for answers and extraction, the question, the retrieved passages or
 > document text, and recent turns of the conversation are sent to Anthropic's API.
 > Embeddings and search stay local. Use non-sensitive documents. The MCP server and
 > Langfuse run locally; traces carry no question, answer or document text unless you set
 > `TRACE_CONTENT=true`. An MCP client you connect (Claude Desktop, Claude Code) sends the
-> passages it reads to its own model provider.
+> passages it reads to its own model provider. Each account sees only its own data; people
+> who can read the database or start the MCP server locally are outside that boundary
+> (ADR 0033).
 
 ## What exists today
 
@@ -77,12 +82,18 @@ cache, ~1.1 GB RAM for the API process once the model is loaded. No GPU needed.
 ```bash
 make setup            # create .env from .env.example, uv sync --locked, npm ci
 make db-up            # start PostgreSQL + pgvector on 127.0.0.1:5434 (waits for healthy)
-make migrate          # alembic upgrade head (pgvector, documents, chunks, HNSW index)
+make migrate          # alembic upgrade head (incl. 0007: accounts and ownership)
 make models           # one-time: download the pinned embedding model (~490 MB)
 # optional, for /chat: put ANTHROPIC_API_KEY=... into .env (never commit it)
 make api              # http://127.0.0.1:8000  (docs: /docs)
 make web              # http://localhost:3000  (in another terminal)
 ```
+
+Open <http://localhost:3000>: you are sent to **Sign in**; choose **Create an account**
+(open locally; closed when `APP_ENV=production`, where `make admin ARGS="create-user
+--email you@example.com"` creates accounts). **Upgrading from M4?** Migration 0007 gives
+all existing documents and conversations to `owner@localhost`, which has no password:
+`make admin ARGS="set-password --email owner@localhost"` activates it.
 
 `/status` shows the API, the database and the embedding model. The model loads in the
 background a few seconds after the API starts (readiness says `loading` until then).
@@ -154,8 +165,8 @@ the server from their own working directory).
 **Claude Code**, for your user only (`--scope project` writes a shareable `.mcp.json`):
 
 ```bash
-claude mcp add nexus-ai -- uv run --directory /ABS/PATH/nexus-ai/apps/api \
-  --env-file /ABS/PATH/nexus-ai/.env nexus-mcp
+claude mcp add nexus-ai -e NEXUS_MCP_USER=you@example.com -- \
+  uv run --directory /ABS/PATH/nexus-ai/apps/api --env-file /ABS/PATH/nexus-ai/.env nexus-mcp
 claude mcp list     # nexus-ai should show as connected
 ```
 
@@ -171,7 +182,8 @@ claude mcp list     # nexus-ai should show as connected
         "run", "--directory", "/ABS/PATH/nexus-ai/apps/api",
         "--env-file", "/ABS/PATH/nexus-ai/.env",
         "nexus-mcp"
-      ]
+      ],
+      "env": { "NEXUS_MCP_USER": "you@example.com" }
     }
   }
 }
@@ -184,6 +196,11 @@ client: `cd apps/api && uv run --env-file ../../.env nexus-mcp` should start and
 silently for input (Ctrl-C to stop).
 
 Notes:
+* **`NEXUS_MCP_USER` is required** (M5): the server acts as exactly that NEXUS account
+  and sees only its documents. Without it, or with an unknown email, the server exits
+  before serving anything. It reads the database with the application's credentials, so
+  anyone who can run it locally could read the database directly: the per-user scope
+  protects users from each other's clients, not from the machine's operator.
 * Document text returned to the client is untrusted content; NEXUS's server instructions
   say so, but how a third-party client handles injected instructions is up to that
   client.
@@ -266,6 +283,13 @@ process environment variables; the Makefile injects `.env` with `uv run --env-fi
 | `LANGFUSE_BASE_URL` / `TRACING_SAMPLE_RATE` | `http://127.0.0.1:3100` / `1.0` | Langfuse address; share of requests traced |
 | `TRACE_CONTENT` | `false` | Also send question, answer and tool-argument text to Langfuse |
 | `EVAL_BUDGET_USD` | `0.50` | Hard cap per `make eval-answers` run (answers, agent runs, judge, retries) |
+| `USER_DAILY_BUDGET_USD` | `0.50` | Per-user daily API cap, enforced together with `LLM_DAILY_BUDGET_USD` |
+| `SESSION_TTL_DAYS` / `SESSION_ABSOLUTE_DAYS` | `7` / `30` | Sliding and absolute session lifetime |
+| `REGISTRATION_ENABLED` | unset | Unset: open sign-up except in production |
+| `BOOTSTRAP_OWNER_EMAIL` | `owner@localhost` | Owner of pre-M5 data (migration 0007), created without a password |
+| `TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | Peers allowed to state the client IP (`X-Nexus-Client-IP`) |
+| `LOGIN_MAX_FAILURES_PER_ACCOUNT` / `_PER_IP` / `LOGIN_WINDOW_SECONDS` | `5` / `50` / `900` | Login throttling (bounded memory, per process) |
+| `NEXUS_MCP_USER` | unset | The account an external MCP client acts as (required by `nexus-mcp`) |
 
 Frontend (optional `apps/web/.env.local`, see [`apps/web/.env.example`](apps/web/.env.example)):
 
@@ -295,14 +319,17 @@ Run `make help` for the full list.
 | `make check` | Everything routine CI runs (requires `make db-up`) |
 | `make observability-init` / `-up` / `-down` / `-logs` | Optional local Langfuse |
 | `make eval-retrieval` / `make eval-answers` / `make eval-manifest` | Free retrieval metrics / **paid** answer evaluation ($0.50 cap) / re-pin the dataset |
+| `make e2e` | Browser tests (Playwright + axe) against the scripted backend; no API cost. Set `PLAYWRIGHT_CHANNEL=chrome` where Playwright's Chromium is unavailable |
+| `make security-mutants` | Mutation testing of the 19 security checks (owner filters, CSRF, guard, sessions, budget, MCP): each must make a test fail. Test database only; about 35 minutes; `ARGS="M06 M15"` selects |
+| `make admin ARGS="…"` | `create-user`, `set-password`, `list-users` (passwords by hidden prompt or `--password-stdin`) |
 
 ## Testing strategy
 
-* **Unit** (`tests/unit`, 236 tests): hermetic. Real ASGI app in-process, database on a closed
+* **Unit** (`tests/unit`, 270 tests): hermetic. Real ASGI app in-process, database on a closed
   port, a deterministic feature-hashing embedder instead of the neural model, PDFs generated
   in-test (no binary fixtures). Covers chunking invariants, PDF validation/normalisation,
   filename sanitising, size limits (declared and streamed), error contracts, configuration.
-* **Integration** (`-m integration`, 101 tests): real PostgreSQL in a throwaway
+* **Integration** (`-m integration`, 142 tests): real PostgreSQL in a throwaway
   `<db>_test` database. Covers ingestion end to end, deduplication incl. concurrent
   duplicates, failure paths, graceful and crash interruption, the bounded queue, "no
   connection held while embedding", cascade delete, keyset pagination, HNSW usage, filtered
@@ -356,6 +383,22 @@ Run `make help` for the full list.
 * Routine CI never downloads the model, never calls the Anthropic API, never needs
   Langfuse and never installs RAGAS; `.github/workflows/model.yml` verifies the embedding
   model, the retrieval thresholds and the real stdio MCP server separately.
+* **Accounts and isolation** (M5): auth building blocks (unit); real sessions, CSRF,
+  fixation, revocation, expiry, throttling, uniform errors, secrets kept out of logs and a
+  route inventory proving default-deny (`test_auth.py`); a two-user adversarial matrix
+  over every feature (`test_isolation.py`, checked by mutation); both budgets under
+  concurrency (`test_budgets.py`); migration 0007 with existing data; MCP fail-closed and
+  owner propagation. Most other tests run as one fixed test user through FastAPI's
+  dependency override; the real session path is never overridden in the files above.
+* **Security mutation testing** (M5, `make security-mutants`, `apps/api/scripts/security_mutants.py`):
+  removes one security check at a time and runs the security suites; all 19 mutants must
+  be killed. Files are backed up, restored and checksum-verified (a killed run is restored
+  on the next start); tests use only the throwaway `<db>_test` database. A unit test keeps
+  every mutant's pattern applicable.
+* **Browser** (M5, `make e2e`, 22 tests): sign-up and sign-in, redirects, a password
+  change signing out another browser, upload/search/extraction, RAG and agent chat, two
+  users in two browsers, CSRF rejection, axe scans of every page, keyboard flows and a
+  phone viewport.
 * Integration sessions hold an exclusive lock per test database, so two sessions cannot
   drop each other's database.
 
@@ -363,10 +406,25 @@ Run `make help` for the full list.
 
 * [Architecture overview](docs/architecture/overview.md) · [ADRs](docs/decisions/)
 * [M1 implementation report](docs/milestones/m1-report.md) · [M1 plan](docs/milestones/m1-plan.md) · [M0 report](docs/milestones/m0-report.md)
+* [M5 implementation report](docs/milestones/m5-report.md) · [M5 plan](docs/milestones/m5-plan.md)
 * [M4 implementation report](docs/milestones/m4-report.md) · [M4 plan](docs/milestones/m4-plan.md) · [Evaluation](eval/README.md)
 * [M3 implementation report](docs/milestones/m3-report.md) · [M3 plan](docs/milestones/m3-plan.md)
 * [M2 implementation report](docs/milestones/m2-report.md) · [M2 plan](docs/milestones/m2-plan.md)
-* Learning: [M4 guide](docs/learning/m4-learning-guide.md) · [M4 interview prep](docs/learning/m4-interview-prep.md) · [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+* Learning: [M5 guide](docs/learning/m5-learning-guide.md) · [M5 interview prep](docs/learning/m5-interview-prep.md) · [M4 guide](docs/learning/m4-learning-guide.md) · [M4 interview prep](docs/learning/m4-interview-prep.md) · [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+
+## Known limitations (M5)
+
+* No MFA, email verification or password reset by email (`make admin` resets).
+  Registration cannot hide that an address is already registered (it answers with a
+  generic refusal and is throttled; it is closed in production by default).
+* Login throttling is in memory and per process; it resets on restart. Per-IP limits need
+  a trusted reverse proxy (`TRUSTED_PROXY_HOPS`); without one only the per-account
+  limit applies.
+* The global daily budget is shared by all users (each also has their own cap).
+* Signed-in streams and agent runs that are already running finish after logout or a
+  password change (they were authorized when they started; every new request is checked).
+* Not yet deployable on the public internet: HTTPS, containers and multi-process limits
+  are M6.
 
 ## Known limitations (M4)
 

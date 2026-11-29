@@ -1,0 +1,5 @@
+
+# Playwright (M5)
+/e2e/.tmp/
+/test-results/
+/playwright-report/

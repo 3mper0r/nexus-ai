@@ -150,9 +150,38 @@ def _test_database(base_settings: Settings, test_db: str) -> Iterator[Settings]:
 
 @pytest.fixture(scope="session")
 def migrated_settings(test_settings: Settings) -> Settings:
-    """Settings pointing at a test database upgraded to the latest migration."""
+    """Settings pointing at a test database upgraded to the latest migration, with the
+    fixed test user (``tests.conftest.TEST_USER_ID``) that owns fixture data."""
     command.upgrade(alembic_config(test_settings), "head")
+    asyncio.run(_seed_test_user(test_settings))
     return test_settings
+
+
+async def _seed_test_user(settings: Settings) -> None:
+    from tests.conftest import TEST_USER_EMAIL, TEST_USER_ID
+
+    connection = await asyncpg.connect(
+        host=settings.postgres_host,
+        port=settings.postgres_port,
+        user=settings.postgres_user,
+        password=settings.postgres_password.get_secret_value(),
+        database=settings.postgres_db,
+        server_settings={"application_name": "nexus-test-observer"},
+    )
+    try:
+        await connection.execute(
+            "INSERT INTO users (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            TEST_USER_ID,
+            TEST_USER_EMAIL,
+        )
+    finally:
+        await connection.close()
+
+
+@pytest.fixture(autouse=True)
+async def _test_user(migrated_settings: Settings) -> None:
+    """Before every test: the migration round-trip test drops and recreates ``users``."""
+    await _seed_test_user(migrated_settings)
 
 
 @pytest.fixture

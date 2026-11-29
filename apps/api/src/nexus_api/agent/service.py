@@ -69,6 +69,7 @@ _BUDGET_STOPS = {"run_budget", "daily_budget"}
 @dataclass(slots=True)
 class PreparedRun:
     conversation_id: uuid.UUID
+    owner_id: uuid.UUID  # from the validated session; scopes every tool call (M5)
     user_message_id: uuid.UUID
     message_id: uuid.UUID
     run_id: uuid.UUID
@@ -138,7 +139,9 @@ class AgentService:
 
     # --- phase 1: admission ---------------------------------------------------------
 
-    async def prepare(self, conversation_id: uuid.UUID, question: str) -> PreparedRun:
+    async def prepare(
+        self, conversation_id: uuid.UUID, question: str, *, owner_id: uuid.UUID
+    ) -> PreparedRun:
         if self._model is None:
             raise LlmNotConfiguredError(
                 "Agent mode needs an Anthropic API key (ANTHROPIC_API_KEY)."
@@ -167,7 +170,7 @@ class AgentService:
         )
         trace.content(input=question)
         try:
-            prepared = await self._prepare(conversation_id, question)
+            prepared = await self._prepare(conversation_id, question, owner_id=owner_id)
         except BaseException as exc:
             self.slots.release()
             self._generation_slots.release()
@@ -178,11 +181,16 @@ class AgentService:
         trace.update(run_id=str(prepared.run_id), message_id=str(prepared.message_id))
         return prepared
 
-    async def _prepare(self, conversation_id: uuid.UUID, question: str) -> PreparedRun:
+    async def _prepare(
+        self, conversation_id: uuid.UUID, question: str, *, owner_id: uuid.UUID
+    ) -> PreparedRun:
         settings = self._settings
         assert self._model is not None  # noqa: S101 - checked in prepare()
         async with self._sessionmaker() as session:
-            if await repository.get_conversation(session, conversation_id) is None:
+            if (
+                await repository.get_conversation(session, conversation_id, owner_id=owner_id)
+                is None
+            ):
                 raise ConversationNotFoundError("Conversation not found.")
             pairs = await repository.completed_pairs(
                 session, conversation_id, limit=settings.rag_history_turns
@@ -204,26 +212,28 @@ class AgentService:
             admitted = await agent_repository.admit_run(
                 self._sessionmaker,
                 conversation_id=conversation_id,
+                owner_id=owner_id,
                 question=question,
                 model=self._model.model_name,
                 run_id=run_id,
                 first_usage_id=first_usage_id,
                 reservation_usd=reservation,
-                budget_usd=Decimal(str(settings.llm_daily_budget_usd)),
+                budget=repository.Budget.for_user(settings, owner_id),
                 limits=self.limits.as_json(),
             )
+        except repository.ConversationNotOwnedError as exc:
+            raise ConversationNotFoundError("Conversation not found.") from exc
         except repository.ConversationBusyError as exc:
             raise ConversationBusyAppError(
                 "An answer is already being generated in this conversation."
             ) from exc
         except repository.BudgetExceededError as exc:
             raise LlmBudgetExceededError(
-                f"The daily API budget (${settings.llm_daily_budget_usd:.2f}) is used up "
-                f"(${exc.spent:.4f} spent or reserved). It resets at midnight UTC.",
-                headers={"Retry-After": str(_seconds_until_utc_midnight())},
+                exc.message(), headers={"Retry-After": str(_seconds_until_utc_midnight())}
             ) from exc
         return PreparedRun(
             conversation_id=conversation_id,
+            owner_id=owner_id,
             user_message_id=admitted.user_message_id,
             message_id=admitted.assistant_message_id,
             run_id=run_id,
@@ -301,7 +311,7 @@ class AgentService:
                     run_id=prepared.run_id,
                     model=prepared.model,
                     reservation_usd=reservation,
-                    budget_usd=Decimal(str(service._settings.llm_daily_budget_usd)),
+                    budget=repository.Budget.for_user(service._settings, prepared.owner_id),
                 )
 
             async def settle_call(self, usage_id: uuid.UUID, cost: Decimal | None) -> None:
@@ -329,6 +339,7 @@ class AgentService:
         runner = AgentRunner(
             model=self._model,
             executor=self._executor,
+            owner_id=prepared.owner_id,
             accounting=self._accounting(prepared, runner_ref),
             limits=self.limits,
             first_usage_id=prepared.first_usage_id,

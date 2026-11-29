@@ -24,7 +24,7 @@ from nexus_api.llm.generator import (
     TextDelta,
 )
 from nexus_api.llm.pricing import TokenUsage
-from tests.conftest import wait_until
+from tests.conftest import TEST_USER_ID, wait_until
 from tests.fakes import ScriptedGenerator, cited_answer
 from tests.integration.harness import (
     Serve,
@@ -258,7 +258,7 @@ async def test_closing_the_event_stream_records_cancellation_and_closes_upstream
         await ingest_pdf(client, "Content.")
         conversation_id = await new_conversation(client)
         chat = app.state.chat_service
-        prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None)
+        prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None, owner_id=TEST_USER_ID)
         events = chat.stream(prepared)
         names = [(await anext(events))["event"], (await anext(events))["event"]]
         await events.aclose()
@@ -300,7 +300,7 @@ async def test_response_that_never_starts_frees_the_slot_and_the_conversation(
         await ingest_pdf(client, "Content.")
         conversation_id = await new_conversation(client)
         chat = app.state.chat_service
-        prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None)
+        prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None, owner_id=TEST_USER_ID)
         assert chat.slots.active == 1
         send, _ = _asgi_send_failing_at(0)  # http.response.start fails
         with pytest.raises(OSError, match="client went away"):
@@ -328,7 +328,7 @@ async def test_send_failure_mid_stream_closes_the_answer_through_the_route(
         await ingest_pdf(client, "Content.")
         conversation_id = await new_conversation(client)
         chat = app.state.chat_service
-        prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None)
+        prepared = await chat.prepare(uuid.UUID(conversation_id), "Q?", None, owner_id=TEST_USER_ID)
         send, sent = _asgi_send_failing_at(2)  # start and meta sent, first delta fails
         with pytest.raises(OSError, match="client went away"):
             await answer_response(chat, prepared)(_SCOPE, _never_disconnect, send)
@@ -451,7 +451,8 @@ async def test_concurrent_admissions_cannot_overspend_the_budget(
         for conversation_id in conversation_ids:
             await fetch_value(
                 migrated_settings,
-                "INSERT INTO conversations (id, title) VALUES ($1, 'race')",
+                "INSERT INTO conversations (id, owner_id, title) VALUES ($1, "
+                "'00000000-0000-4000-8000-00000000a11c', 'race')",
                 conversation_id,
             )
 
@@ -460,10 +461,11 @@ async def test_concurrent_admissions_cannot_overspend_the_budget(
                 await repository.admit_generation(
                     sessionmaker,
                     conversation_id=conversation_id,
+                    owner_id=TEST_USER_ID,
                     question="Q?",
                     model="claude-sonnet-5-5",
                     reservation_usd=Decimal("0.40"),
-                    budget_usd=Decimal("1.00"),
+                    budget=repository.Budget(daily_usd=Decimal("1.00")),
                     retrieved=[],
                 )
             except repository.BudgetExceededError:
@@ -529,7 +531,8 @@ async def test_startup_marks_interrupted_generations_and_keeps_their_reservation
     conversation_id, message_id = uuid.uuid4(), uuid.uuid4()
     await fetch_value(
         migrated_settings,
-        "WITH c AS (INSERT INTO conversations (id, title) VALUES ($1, 'Crashed') RETURNING id)"
+        "WITH c AS (INSERT INTO conversations (id, owner_id, title) VALUES ($1, "
+        "'00000000-0000-4000-8000-00000000a11c', 'Crashed') RETURNING id)"
         " INSERT INTO messages (id, conversation_id, role, content, status, citations, retrieved,"
         " reserved_cost_usd) SELECT $2, id, 'assistant', '', 'streaming', '[]', '[]', 0.05 FROM c",
         conversation_id,

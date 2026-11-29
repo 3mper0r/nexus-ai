@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
@@ -14,6 +15,8 @@ from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from nexus_api.api.deps import require_user
+from nexus_api.auth.session import Principal
 from nexus_api.core.config import Settings
 from nexus_api.embeddings.base import Embedder
 
@@ -33,7 +36,7 @@ def live_anthropic_api_key() -> SecretStr | None:
     return SecretStr(_LIVE_ANTHROPIC_API_KEY) if _LIVE_ANTHROPIC_API_KEY else None
 
 
-ClientFactory = Callable[[FastAPI], AbstractAsyncContextManager[httpx.AsyncClient]]
+ClientFactory = Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]]
 
 
 @pytest.fixture
@@ -81,9 +84,34 @@ async def wait_until_accepting(app: FastAPI) -> None:
     )
 
 
+# --- Authentication in tests (M5) ----------------------------------------------------
+#
+# Most tests exercise features, not sign-in. They run as one fixed test user through
+# FastAPI's dependency override of ``require_user``: the same seam production uses, so
+# every handler still receives a principal and every query is still owner-scoped.
+# The real session and CSRF path is tested without any override in test_auth*.py and
+# the isolation matrix (tests/integration/test_isolation.py).
+TEST_USER_ID = uuid.UUID("00000000-0000-4000-8000-00000000a11c")
+TEST_USER_EMAIL = "test-user@nexus.test"
+
+
+def principal_for(user_id: uuid.UUID = TEST_USER_ID, email: str = TEST_USER_EMAIL) -> Principal:
+    return Principal(user_id, email, uuid.UUID(int=0), "t" * 43)
+
+
+def authenticate_as(app: FastAPI, principal: Principal | None = None) -> None:
+    chosen = principal or principal_for()
+    app.dependency_overrides[require_user] = lambda: chosen
+
+
 @asynccontextmanager
-async def _client_for(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+async def _client_for(app: FastAPI, *, auth: bool = True) -> AsyncIterator[httpx.AsyncClient]:
+    """``auth=True`` (default): requests run as the test user. ``auth=False``: no
+    override; the real session and CSRF checks apply."""
+    if auth and require_user not in app.dependency_overrides:
+        authenticate_as(app)
     # LifespanManager runs startup/shutdown exactly like uvicorn would.
+    # The test user's row is seeded by the integration fixture ``migrated_settings``.
     async with LifespanManager(app) as manager:
         # The model loads in the background; let it settle (ready or failed) so
         # readiness assertions are deterministic.

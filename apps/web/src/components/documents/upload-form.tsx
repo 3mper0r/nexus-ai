@@ -1,8 +1,9 @@
 "use client";
 
-import { useActionState, useId, useRef, useState } from "react";
+import { useActionState, useCallback, useId, useRef, useState } from "react";
 
-import { type UploadState, uploadAction } from "@/app/documents/actions";
+import { type UploadState, uploadAction } from "@/app/(app)/documents/actions";
+import { CsrfField } from "@/components/session-provider";
 import { formatBytes, MAX_UPLOAD_BYTES } from "@/lib/format";
 
 const initialState: UploadState = { kind: "idle" };
@@ -15,6 +16,16 @@ export function UploadForm() {
   const inputRef = useRef<HTMLInputElement>(null);
   const inputId = useId();
   const hintId = useId();
+
+  // A file chosen before React hydrated this form is already in the input, but its
+  // change event fired before React listened (M5 audit). When the input attaches,
+  // adopt that file. Stable callback: runs once on attach, not on every render.
+  const attachInput = useCallback((node: HTMLInputElement | null) => {
+    inputRef.current = node;
+    const early = node?.files?.item(0);
+    if (early) choose(early);
+     
+  }, []);
 
   function choose(file: File | null) {
     setSelected(file);
@@ -44,6 +55,7 @@ export function UploadForm() {
       }}
       className="space-y-3"
     >
+      <CsrfField />
       <label
         htmlFor={inputId}
         onDragOver={(event) => {
@@ -79,7 +91,7 @@ export function UploadForm() {
             : `Text-based PDFs up to ${formatBytes(MAX_UPLOAD_BYTES)} · English, German and 90+ other languages`}
         </span>
         <input
-          ref={inputRef}
+          ref={attachInput}
           id={inputId}
           name="file"
           type="file"

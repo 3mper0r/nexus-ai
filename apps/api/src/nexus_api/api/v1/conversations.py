@@ -19,6 +19,7 @@ from nexus_api.agent import repository as agent_repository
 from nexus_api.api.deps import (
     AgentServiceDep,
     ChatServiceDep,
+    CurrentUserDep,
     DbSessionDep,
     ExtractionServiceDep,
     SettingsDep,
@@ -125,6 +126,7 @@ class LlmStatus(BaseModel):
     remaining_today_usd: float | None
     active_generations: int
     max_concurrent_generations: int
+    user: dict[str, Any]  # the signed-in user's own spend against their daily cap (M5)
     agent: dict[str, Any]
     extraction: dict[str, Any]
     tracing: dict[str, Any]
@@ -167,8 +169,11 @@ def _message_out(
     return out
 
 
-async def _conversation(session: DbSessionDep, conversation_id: uuid.UUID) -> Conversation:
-    conversation = await repository.get_conversation(session, conversation_id)
+async def _conversation(
+    session: DbSessionDep, conversation_id: uuid.UUID, owner_id: uuid.UUID
+) -> Conversation:
+    """The owner's conversation, or 404 (also for another user's id, ADR 0032)."""
+    conversation = await repository.get_conversation(session, conversation_id, owner_id=owner_id)
     if conversation is None:
         raise ConversationNotFoundError("Conversation not found.")
     return conversation
@@ -180,19 +185,23 @@ async def _conversation(session: DbSessionDep, conversation_id: uuid.UUID) -> Co
     summary="Start a conversation",
     responses=_ERRORS,
 )
-async def create_conversation(body: ConversationCreate, session: DbSessionDep) -> ConversationOut:
-    conversation = await repository.create_conversation(session, body.title)
+async def create_conversation(
+    body: ConversationCreate, session: DbSessionDep, user: CurrentUserDep
+) -> ConversationOut:
+    conversation = await repository.create_conversation(session, body.title, owner_id=user.user_id)
     await session.commit()
     return ConversationOut.model_validate(conversation)
 
 
 @router.get("/conversations", summary="List conversations (most recent first)")
 async def list_conversations(
-    session: DbSessionDep, limit: Annotated[int, Query(ge=1, le=100)] = 50
+    session: DbSessionDep,
+    user: CurrentUserDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[ConversationOut]:
     return [
         ConversationOut.model_validate(c)
-        for c in await repository.list_conversations(session, limit=limit)
+        for c in await repository.list_conversations(session, owner_id=user.user_id, limit=limit)
     ]
 
 
@@ -201,8 +210,10 @@ async def list_conversations(
     summary="A conversation with its messages",
     responses=_ERRORS,
 )
-async def get_conversation(conversation_id: uuid.UUID, session: DbSessionDep) -> ConversationDetail:
-    conversation = await _conversation(session, conversation_id)
+async def get_conversation(
+    conversation_id: uuid.UUID, session: DbSessionDep, user: CurrentUserDep
+) -> ConversationDetail:
+    conversation = await _conversation(session, conversation_id, user.user_id)
     messages = await repository.list_messages(session, conversation_id)
     runs = await agent_repository.runs_for_messages(
         session, [m.id for m in messages if m.mode == "agent" and m.role == "assistant"]
@@ -219,11 +230,13 @@ async def get_conversation(conversation_id: uuid.UUID, session: DbSessionDep) ->
     summary="Delete a conversation and its messages",
     responses=_ERRORS,
 )
-async def delete_conversation(conversation_id: uuid.UUID, session: DbSessionDep) -> None:
-    await _conversation(session, conversation_id)
+async def delete_conversation(
+    conversation_id: uuid.UUID, session: DbSessionDep, user: CurrentUserDep
+) -> None:
+    await _conversation(session, conversation_id, user.user_id)
     if await repository.has_streaming_message(session, conversation_id):
         raise ConversationBusyAppError("An answer is still being generated in this conversation.")
-    await repository.delete_conversation(session, conversation_id)
+    await repository.delete_conversation(session, conversation_id, owner_id=user.user_id)
     await session.commit()
 
 
@@ -240,13 +253,20 @@ async def delete_conversation(conversation_id: uuid.UUID, session: DbSessionDep)
     },
 )
 async def ask(
-    conversation_id: uuid.UUID, body: AskRequest, chat: ChatServiceDep, agent: AgentServiceDep
+    conversation_id: uuid.UUID,
+    body: AskRequest,
+    chat: ChatServiceDep,
+    agent: AgentServiceDep,
+    user: CurrentUserDep,
 ) -> EventSourceResponse:
     # Admission happens here, before the response starts: errors are plain JSON.
+    # The owner is the session's user: it scopes history, retrieval, tools and budget.
     if body.mode == "agent":
-        run = await agent.prepare(conversation_id, body.content)
+        run = await agent.prepare(conversation_id, body.content, owner_id=user.user_id)
         return answer_response(agent, run)
-    prepared = await chat.prepare(conversation_id, body.content, body.document_ids)
+    prepared = await chat.prepare(
+        conversation_id, body.content, body.document_ids, owner_id=user.user_id
+    )
     return answer_response(chat, prepared)
 
 
@@ -302,8 +322,9 @@ async def llm_status(
     extraction: ExtractionServiceDep,
     tracing: TracingDep,
     settings: SettingsDep,
+    user: CurrentUserDep,
 ) -> LlmStatus:
-    status = await chat.status()
+    status = await chat.status(user.user_id)
     status["agent"] = {
         "configured": agent.configured,
         "effort": agent.effort,

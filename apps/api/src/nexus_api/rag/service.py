@@ -79,6 +79,7 @@ class GenerationSlots:
 @dataclass(slots=True)
 class PreparedAnswer:
     conversation_id: uuid.UUID
+    owner_id: uuid.UUID
     user_message_id: uuid.UUID
     message_id: uuid.UUID
     question: str
@@ -161,7 +162,10 @@ class ChatService:
         conversation_id: uuid.UUID,
         question: str,
         document_ids: Sequence[uuid.UUID] | None,
+        *,
+        owner_id: uuid.UUID,
     ) -> PreparedAnswer:
+        """``owner_id`` comes from the validated session, never from the request body."""
         if self._generator is None:
             raise LlmNotConfiguredError(
                 "Grounded answers need an Anthropic API key (ANTHROPIC_API_KEY)."
@@ -183,7 +187,9 @@ class ChatService:
         )
         trace.content(input=question)
         try:
-            prepared = await self._prepare(conversation_id, question, document_ids, trace)
+            prepared = await self._prepare(
+                conversation_id, question, document_ids, trace, owner_id=owner_id
+            )
         except BaseException as exc:
             self.slots.release()
             trace.end_for(exc)
@@ -197,12 +203,17 @@ class ChatService:
         question: str,
         document_ids: Sequence[uuid.UUID] | None,
         trace: Observation = NOOP,
+        *,
+        owner_id: uuid.UUID,
     ) -> PreparedAnswer:
         settings = self._settings
         embedder = self._embedder_provider.get()  # 503 while the model loads
 
         async with self._sessionmaker() as session:
-            if await repository.get_conversation(session, conversation_id) is None:
+            if (
+                await repository.get_conversation(session, conversation_id, owner_id=owner_id)
+                is None
+            ):
                 raise ConversationNotFoundError("Conversation not found.")
             pairs = await repository.completed_pairs(
                 session, conversation_id, limit=settings.rag_history_turns
@@ -221,6 +232,7 @@ class ChatService:
                 hits = await search_chunks(
                     session,
                     query_vector,
+                    owner_id=owner_id,
                     top_k=settings.rag_top_k,
                     ef_search=settings.search_ef_search,
                     embedding_model=embedder.model_id,
@@ -241,15 +253,19 @@ class ChatService:
                 stored = await repository.store_no_context_turn(
                     self._sessionmaker,
                     conversation_id=conversation_id,
+                    owner_id=owner_id,
                     question=question,
                     answer=NO_CONTEXT_ANSWER,
                 )
+            except repository.ConversationNotOwnedError as exc:
+                raise ConversationNotFoundError("Conversation not found.") from exc
             except repository.ConversationBusyError as exc:
                 raise ConversationBusyAppError(
                     "An answer is already being generated in this conversation."
                 ) from exc
             return PreparedAnswer(
                 conversation_id,
+                owner_id,
                 stored.user_message_id,
                 stored.assistant_message_id,
                 question,
@@ -279,10 +295,11 @@ class ChatService:
             admitted = await repository.admit_generation(
                 self._sessionmaker,
                 conversation_id=conversation_id,
+                owner_id=owner_id,
                 question=question,
                 model=settings.llm_model,
                 reservation_usd=reservation,
-                budget_usd=Decimal(str(settings.llm_daily_budget_usd)),
+                budget=repository.Budget.for_user(settings, owner_id),
                 retrieved=[
                     {
                         "chunk_id": str(p.chunk_id),
@@ -294,18 +311,19 @@ class ChatService:
                     for p in d.passages
                 ],
             )
+        except repository.ConversationNotOwnedError as exc:
+            raise ConversationNotFoundError("Conversation not found.") from exc
         except repository.ConversationBusyError as exc:
             raise ConversationBusyAppError(
                 "An answer is already being generated in this conversation."
             ) from exc
         except repository.BudgetExceededError as exc:
             raise LlmBudgetExceededError(
-                f"The daily API budget (${settings.llm_daily_budget_usd:.2f}) is used up "
-                f"(${exc.spent:.4f} spent or reserved). It resets at midnight UTC.",
-                headers={"Retry-After": str(_seconds_until_utc_midnight())},
+                exc.message(), headers={"Retry-After": str(_seconds_until_utc_midnight())}
             ) from exc
         return PreparedAnswer(
             conversation_id,
+            owner_id,
             admitted.user_message_id,
             admitted.assistant_message_id,
             question,
@@ -517,15 +535,19 @@ class ChatService:
 
     # --- status -----------------------------------------------------------------------
 
-    async def status(self) -> dict[str, Any]:
-        """Configuration and today's spend. Degrades (spend unknown) without a database."""
+    async def status(self, user_id: uuid.UUID) -> dict[str, Any]:
+        """Configuration, today's global spend and the user's own spend against their cap.
+        Degrades (spend unknown) without a database."""
         budget = Decimal(str(self._settings.llm_daily_budget_usd))
+        cap = Decimal(str(self._settings.user_daily_budget_usd))
         spent: Decimal | None
+        mine: Decimal | None
         try:
             spent = await repository.spent_today_standalone(self._sessionmaker)
+            mine = await repository.spent_today_standalone(self._sessionmaker, user_id)
         except Exception as exc:
             logger.warning("llm_status_spend_unavailable", error_type=type(exc).__name__)
-            spent = None
+            spent = mine = None
         return {
             "configured": self.configured,
             "ready": self._ready,
@@ -539,6 +561,13 @@ class ChatService:
             else None,
             "active_generations": self.slots.active,
             "max_concurrent_generations": self.slots.limit,
+            "user": {
+                "daily_budget_usd": float(cap),
+                "spent_today_usd": float(mine) if mine is not None else None,
+                "remaining_today_usd": float(max(Decimal(0), cap - mine))
+                if mine is not None
+                else None,
+            },
         }
 
 

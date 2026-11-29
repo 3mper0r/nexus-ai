@@ -34,7 +34,10 @@
   (the whole address); format and ≤ 254 characters validated.
 * **No enumeration:** login answers "invalid email or password" with one Argon2
   verification in every case (a dummy hash for unknown accounts). Registration of an
-  existing email answers like a success and logs nothing user-visible.
+  existing email: *as implemented*, a generic refusal, throttled per IP, with sign-up
+  closed in production by default. Without email verification a fake success cannot hide
+  the existing account (that person could not sign in); deviation recorded in the M5
+  report.
 * **Never logged:** passwords, raw tokens, CSRF tokens, `Authorization` and `Cookie`
   headers. A log-capture test runs register, login, password change and logout.
 * **Throttling with bounded memory:** fixed-capacity maps (LRU eviction, e.g. 10,000 keys)

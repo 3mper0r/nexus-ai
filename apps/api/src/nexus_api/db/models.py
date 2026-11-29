@@ -60,12 +60,54 @@ _status_type = Enum(
 )
 
 
+# --- M5: accounts -----------------------------------------------------------------
+
+
+class User(Base):
+    """An account (ADR 0031). ``email`` is stored normalised (``auth.emails``).
+
+    ``password_hash`` is NULL for an account that cannot sign in yet: the bootstrap
+    owner of pre-M5 data, activated with ``nexus-admin set-password``.
+    """
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class UserSession(Base):
+    """A server-side session. Only the SHA-256 of the token is stored."""
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    absolute_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    user_agent: Mapped[str | None] = mapped_column(String(200))
+
+    __table_args__ = (Index("ix_user_sessions_user_id", "user_id"),)
+
+
 class Document(Base):
     __tablename__ = "documents"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    # Ownership (M5): every document belongs to exactly one user.
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     filename: Mapped[str] = mapped_column(String(255))
-    sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    # Unique per owner, not globally: dedup must never return another user's document.
+    sha256: Mapped[str] = mapped_column(String(64))
     size_bytes: Mapped[int] = mapped_column(Integer)
     page_count: Mapped[int] = mapped_column(Integer)
     status: Mapped[DocumentStatus] = mapped_column(_status_type)
@@ -83,7 +125,9 @@ class Document(Base):
             "status IN ('pending', 'processing', 'ready', 'failed')", name="status_valid"
         ),
         CheckConstraint("page_count >= 1", name="page_count_positive"),
+        UniqueConstraint("owner_id", "sha256", name="uq_documents_owner_id_sha256"),
         Index("ix_documents_created_at_id", created_at.desc(), id.desc()),
+        Index("ix_documents_owner_id_created_at", "owner_id", created_at.desc(), id.desc()),
     )
 
 
@@ -142,11 +186,15 @@ class Conversation(Base):
     __tablename__ = "conversations"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     title: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    __table_args__ = (Index("ix_conversations_updated_at", updated_at.desc()),)
+    __table_args__ = (
+        Index("ix_conversations_updated_at", updated_at.desc()),
+        Index("ix_conversations_owner_id_updated_at", "owner_id", updated_at.desc()),
+    )
 
 
 class Message(Base):
@@ -205,12 +253,16 @@ class LlmUsage(Base):
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
     kind: Mapped[str] = mapped_column(String(16), server_default="answer", default="answer")
     run_id: Mapped[uuid.UUID | None] = mapped_column()
+    # Whose spend this is (M5): NULL for evaluation runs, which count toward the global
+    # budget only. SET NULL keeps the spend if an account is ever removed.
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
         CheckConstraint("kind IN ('answer', 'agent', 'extract', 'eval')", name="kind_valid"),
         Index("ix_llm_usage_created_at", "created_at"),
         Index("ix_llm_usage_run_id", "run_id"),
+        Index("ix_llm_usage_user_id_created_at", "user_id", "created_at"),
     )
 
 

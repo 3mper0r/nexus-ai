@@ -5,6 +5,8 @@ import { AutoRefresh } from "@/components/documents/auto-refresh";
 import { DeleteButton } from "@/components/documents/delete-button";
 import { DocumentActions } from "@/components/documents/extract-facts";
 import { StatusBadge } from "@/components/status-badge";
+import { Alert } from "@/components/ui/alert";
+import { EmptyState } from "@/components/ui/empty-state";
 import { getLlmStatus } from "@/lib/api/conversations";
 import { listDocuments } from "@/lib/api/documents";
 import type { DocumentOut } from "@/lib/api/types";
@@ -19,10 +21,9 @@ export async function DocumentLibrary() {
 
   if (!result.ok) {
     return (
-      <div role="alert" className="rounded-card border border-danger/30 bg-danger/10 p-4 text-sm text-danger">
-        <p className="font-medium">The document library could not be loaded.</p>
-        <p className="mt-1 text-danger/90">{result.error.message}</p>
-      </div>
+      <Alert title="The document library could not be loaded" requestId={result.error.requestId}>
+        {result.error.message}
+      </Alert>
     );
   }
 
@@ -41,9 +42,10 @@ export async function DocumentLibrary() {
       </div>
 
       {documents.length === 0 ? (
-        <div className="rounded-card border border-border bg-surface p-8 text-center text-sm text-muted">
-          No documents yet. Upload a PDF above to make it searchable.
-        </div>
+        <EmptyState
+          title="Your library is empty"
+          description="Upload a text-based PDF above. It becomes searchable, and Chat can answer from it with page citations."
+        />
       ) : (
         <ul className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface">
           {documents.map((document) => (
@@ -116,7 +118,7 @@ function PdfIcon() {
 
 export function DocumentLibrarySkeleton() {
   return (
-    <div className="space-y-4" aria-busy="true" aria-label="Loading documents">
+    <div className="space-y-4" role="status" aria-busy="true" aria-label="Loading documents">
       <div className="h-4 w-48 animate-pulse rounded bg-surface-raised" />
       <div className="h-40 animate-pulse rounded-card border border-border bg-surface" />
     </div>

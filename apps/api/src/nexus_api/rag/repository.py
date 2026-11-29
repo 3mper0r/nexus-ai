@@ -12,6 +12,13 @@ conversation cannot reopen the budget.
 Concurrent requests serialise on the lock, so they cannot both pass the check and
 overspend together. Because reservations live in the database, the check also holds
 across processes and survives restarts.
+
+M5 (ADR 0032): every ledger row carries the ``user_id`` it is spent for, and admission
+checks **both** the global daily budget and the user's daily cap in the same locked
+transaction. Settlement and cancellation update the same row, so both sums stay exact.
+Evaluation rows have no user: they count toward the global budget only. Conversation
+functions take ``owner_id`` and filter on it in SQL; admission re-checks ownership
+under the lock.
 """
 
 from __future__ import annotations
@@ -45,10 +52,41 @@ class ConversationBusyError(Exception):
 
 
 class BudgetExceededError(Exception):
-    def __init__(self, spent: Decimal, budget: Decimal) -> None:
-        super().__init__("daily LLM budget exceeded")
+    def __init__(self, spent: Decimal, budget: Decimal, *, scope: str = "global") -> None:
+        super().__init__(f"{scope} daily LLM budget exceeded")
         self.spent = spent
         self.budget = budget
+        self.scope = scope  # "global" or "user"
+
+    def message(self) -> str:
+        if self.scope == "user":
+            return (
+                f"Your daily API budget (${self.budget:.2f}) is used up. It resets at midnight UTC."
+            )
+        return f"The daily API budget (${self.budget:.2f}) is used up. It resets at midnight UTC."
+
+
+class ConversationNotOwnedError(Exception):
+    """The conversation does not exist for this user (re-checked under the lock)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Budget:
+    """Limits one reservation must fit: the global day and, for a user, their day."""
+
+    daily_usd: Decimal
+    user_id: uuid.UUID | None = None
+    user_daily_usd: Decimal | None = None
+
+    @classmethod
+    def for_user(cls, settings: Any, user_id: uuid.UUID | None) -> Budget:
+        return cls(
+            daily_usd=Decimal(str(settings.llm_daily_budget_usd)),
+            user_id=user_id,
+            user_daily_usd=(
+                Decimal(str(settings.user_daily_budget_usd)) if user_id is not None else None
+            ),
+        )
 
 
 def _start_of_today_utc() -> datetime:
@@ -56,42 +94,88 @@ def _start_of_today_utc() -> datetime:
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _spent_today_query() -> Select[tuple[Decimal]]:
-    return select(
+def _spent_today_query(user_id: uuid.UUID | None = None) -> Select[tuple[Decimal]]:
+    statement = select(
         func.coalesce(func.sum(func.coalesce(LlmUsage.cost_usd, LlmUsage.reserved_cost_usd)), 0)
     ).where(LlmUsage.created_at >= _start_of_today_utc())
+    if user_id is not None:
+        statement = statement.where(LlmUsage.user_id == user_id)
+    return statement
 
 
-async def spent_today(session: AsyncSession) -> Decimal:
-    value = (await session.execute(_spent_today_query())).scalar_one()
+async def spent_today(session: AsyncSession, user_id: uuid.UUID | None = None) -> Decimal:
+    """Global spend today, or one user's when ``user_id`` is given."""
+    value = (await session.execute(_spent_today_query(user_id))).scalar_one()
     return Decimal(value or 0)
+
+
+async def check_budget(session: AsyncSession, budget: Budget, reservation: Decimal) -> None:
+    """Call with the budget lock held. Raises ``BudgetExceededError`` (scope global or
+    user) if the reservation does not fit both limits."""
+    spent = await spent_today(session)
+    if spent + reservation > budget.daily_usd:
+        raise BudgetExceededError(spent, budget.daily_usd, scope="global")
+    if budget.user_id is not None and budget.user_daily_usd is not None:
+        mine = await spent_today(session, budget.user_id)
+        if mine + reservation > budget.user_daily_usd:
+            raise BudgetExceededError(mine, budget.user_daily_usd, scope="user")
+
+
+async def lock_budget(session: AsyncSession) -> None:
+    await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUDGET_LOCK_KEY})
+
+
+async def owns_conversation(
+    session: AsyncSession, conversation_id: uuid.UUID, owner_id: uuid.UUID
+) -> bool:
+    result = await session.execute(
+        select(Conversation.id).where(
+            Conversation.id == conversation_id, Conversation.owner_id == owner_id
+        )
+    )
+    return result.scalar_one_or_none() is not None
 
 
 # --- conversations (request-scoped session; caller commits) --------------------------
 
 
-async def create_conversation(session: AsyncSession, title: str | None) -> Conversation:
-    conversation = Conversation(id=uuid.uuid4(), title=(title or "New conversation")[:TITLE_MAX])
+async def create_conversation(
+    session: AsyncSession, title: str | None, *, owner_id: uuid.UUID
+) -> Conversation:
+    conversation = Conversation(
+        id=uuid.uuid4(), owner_id=owner_id, title=(title or "New conversation")[:TITLE_MAX]
+    )
     session.add(conversation)
     await session.flush()
     await session.refresh(conversation)
     return conversation
 
 
-async def list_conversations(session: AsyncSession, *, limit: int) -> list[Conversation]:
+async def list_conversations(
+    session: AsyncSession, *, owner_id: uuid.UUID, limit: int
+) -> list[Conversation]:
     result = await session.execute(
-        select(Conversation).order_by(Conversation.updated_at.desc()).limit(limit)
+        select(Conversation)
+        .where(Conversation.owner_id == owner_id)
+        .order_by(Conversation.updated_at.desc())
+        .limit(limit)
     )
     return list(result.scalars())
 
 
 async def get_conversation(
-    session: AsyncSession, conversation_id: uuid.UUID
+    session: AsyncSession, conversation_id: uuid.UUID, *, owner_id: uuid.UUID
 ) -> Conversation | None:
-    return await session.get(Conversation, conversation_id)
+    result = await session.execute(
+        select(Conversation).where(
+            Conversation.id == conversation_id, Conversation.owner_id == owner_id
+        )
+    )
+    return result.scalar_one_or_none()
 
 
 async def list_messages(session: AsyncSession, conversation_id: uuid.UUID) -> list[Message]:
+    """Call only after ``get_conversation`` (with the owner) has succeeded."""
     result = await session.execute(
         select(Message)
         .where(Message.conversation_id == conversation_id)
@@ -112,9 +196,13 @@ async def has_streaming_message(session: AsyncSession, conversation_id: uuid.UUI
     return bool(result.scalar_one())
 
 
-async def delete_conversation(session: AsyncSession, conversation_id: uuid.UUID) -> bool:
+async def delete_conversation(
+    session: AsyncSession, conversation_id: uuid.UUID, *, owner_id: uuid.UUID
+) -> bool:
     result = await session.execute(
-        delete(Conversation).where(Conversation.id == conversation_id).returning(Conversation.id)
+        delete(Conversation)
+        .where(Conversation.id == conversation_id, Conversation.owner_id == owner_id)
+        .returning(Conversation.id)
     )
     return result.scalar_one_or_none() is not None
 
@@ -155,21 +243,22 @@ async def admit_generation(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     conversation_id: uuid.UUID,
+    owner_id: uuid.UUID,
     question: str,
     model: str,
     reservation_usd: Decimal,
-    budget_usd: Decimal,
+    budget: Budget,
     retrieved: list[dict[str, Any]],
 ) -> AdmittedGeneration:
     async with sessionmaker() as session, session.begin():
-        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUDGET_LOCK_KEY})
+        await lock_budget(session)
+        if not await owns_conversation(session, conversation_id, owner_id):
+            raise ConversationNotOwnedError
         # Under the same lock: one generation at a time per conversation, so turns
         # cannot interleave and history stays a clean question/answer sequence.
         if await has_streaming_message(session, conversation_id):
             raise ConversationBusyError
-        spent = await spent_today(session)
-        if spent + reservation_usd > budget_usd:
-            raise BudgetExceededError(spent, budget_usd)
+        await check_budget(session, budget, reservation_usd)
         user_id, assistant_id = await insert_turn(session, conversation_id, question)
         session.add(
             Message(
@@ -184,7 +273,14 @@ async def admit_generation(
                 reserved_cost_usd=reservation_usd,
             )
         )
-        session.add(LlmUsage(id=assistant_id, model=model, reserved_cost_usd=reservation_usd))
+        session.add(
+            LlmUsage(
+                id=assistant_id,
+                model=model,
+                reserved_cost_usd=reservation_usd,
+                user_id=budget.user_id,
+            )
+        )
         return AdmittedGeneration(user_id, assistant_id, reservation_usd)
 
 
@@ -194,17 +290,16 @@ async def reserve_usage(
     kind: str,
     model: str,
     reservation_usd: Decimal,
-    budget_usd: Decimal,
+    budget: Budget,
     run_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     """Reserve one model call that has no message of its own (an agent step, an
-    extraction) under the budget lock. Raises ``BudgetExceededError``."""
+    extraction, an evaluation judge request) under the budget lock. Raises
+    ``BudgetExceededError``."""
     usage_id = uuid.uuid4()
     async with sessionmaker() as session, session.begin():
-        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUDGET_LOCK_KEY})
-        spent = await spent_today(session)
-        if spent + reservation_usd > budget_usd:
-            raise BudgetExceededError(spent, budget_usd)
+        await lock_budget(session)
+        await check_budget(session, budget, reservation_usd)
         session.add(
             LlmUsage(
                 id=usage_id,
@@ -212,6 +307,7 @@ async def reserve_usage(
                 kind=kind,
                 run_id=run_id,
                 reserved_cost_usd=reservation_usd,
+                user_id=budget.user_id,
             )
         )
     return usage_id
@@ -229,13 +325,16 @@ async def store_no_context_turn(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     conversation_id: uuid.UUID,
+    owner_id: uuid.UUID,
     question: str,
     answer: str,
 ) -> AdmittedGeneration:
     async with sessionmaker() as session, session.begin():
         # Same lock and rule as admit_generation: no turn may interleave with an
         # answer that is still streaming in this conversation.
-        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BUDGET_LOCK_KEY})
+        await lock_budget(session)
+        if not await owns_conversation(session, conversation_id, owner_id):
+            raise ConversationNotOwnedError
         if await has_streaming_message(session, conversation_id):
             raise ConversationBusyError
         user_id, assistant_id = await insert_turn(session, conversation_id, question)
@@ -385,6 +484,8 @@ async def fail_interrupted_generations(sessionmaker: async_sessionmaker[AsyncSes
         return len(result.all())
 
 
-async def spent_today_standalone(sessionmaker: async_sessionmaker[AsyncSession]) -> Decimal:
+async def spent_today_standalone(
+    sessionmaker: async_sessionmaker[AsyncSession], user_id: uuid.UUID | None = None
+) -> Decimal:
     async with sessionmaker() as session:
-        return await spent_today(session)
+        return await spent_today(session, user_id)

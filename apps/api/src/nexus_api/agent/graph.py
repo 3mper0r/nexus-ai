@@ -188,6 +188,7 @@ class AgentRunner:
         *,
         model: AgentModel,
         executor: ToolExecutor,
+        owner_id: uuid.UUID,
         accounting: RunAccounting,
         limits: AgentLimits,
         first_usage_id: uuid.UUID,
@@ -196,6 +197,10 @@ class AgentRunner:
         self._model = model
         self._trace = trace  # parent of one generation per model call, one span per tool
         self._executor = executor
+        # The run's owner, from the validated session: every tool call is scoped to it.
+        # It is never taken from the model's tool arguments (the schemas have no such
+        # field, and unknown fields are rejected).
+        self._owner_id = owner_id
         self._accounting = accounting
         self._limits = limits
         self._first_usage_id: uuid.UUID | None = first_usage_id
@@ -635,7 +640,9 @@ class AgentRunner:
             self._claimed += grant
             try:
                 async with asyncio.timeout(limits.tool_timeout_seconds):
-                    outcome = await self._executor.execute(call, char_budget=grant)
+                    outcome = await self._executor.execute(
+                        call, char_budget=grant, owner_id=self._owner_id
+                    )
             except TimeoutError:
                 return error_outcome("the tool timed out", "tool_timeout")
             except Exception as exc:  # a broken tool must not end the run

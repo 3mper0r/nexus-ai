@@ -13,6 +13,7 @@ Test infrastructure only; never used by the application.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -169,8 +170,17 @@ class DemoExtractor:
 
 
 def create_demo_app() -> FastAPI:
+    """Real authentication and ownership (M5): the browser signs up and in for real.
+    ``NEXUS_DEMO_FAKE_EMBEDDER=1`` uses the deterministic hash embedder (browser tests
+    in CI, no model download); otherwise the real model loads as in production."""
+    embedder = None
+    if os.environ.get("NEXUS_DEMO_FAKE_EMBEDDER") == "1":
+        from tests.fakes import HashEmbedder
+
+        embedder = HashEmbedder()
     return create_app(
         Settings(),
+        embedder=embedder,
         answer_generator=DemoGenerator(),
         agent_model=DemoAgentModel(),
         extractor=DemoExtractor(),

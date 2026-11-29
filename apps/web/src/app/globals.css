@@ -57,3 +57,33 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/*
+ * Forced colors (Windows high contrast, M5 audit): author backgrounds are replaced by
+ * system colors, so cues carried only by a background disappear. Restore them with
+ * system-color borders, outlines and underlines.
+ */
+@media (forced-colors: active) {
+  /* Buttons whose only edge was their background (primary buttons). */
+  button {
+    border: 1px solid ButtonBorder;
+  }
+  /* The current page in the navigation was shown by background and color only. */
+  [aria-current="page"] {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  /* The selected answer mode (RAG / Agent) was shown by background only. */
+  label:has(> input[type="radio"]:checked) {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+  /* Budget meters: the bar is a background. */
+  [role="meter"] {
+    border: 1px solid CanvasText;
+  }
+  [role="meter"] > div {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+}

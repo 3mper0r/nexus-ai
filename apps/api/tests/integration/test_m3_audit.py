@@ -68,7 +68,7 @@ class _GreedyExecutor:
     def __init__(self) -> None:
         self.granted: list[int] = []
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         self.granted.append(char_budget)
         await asyncio.sleep(0.05)  # overlap with the other parallel calls
         return ToolOutcome(content="x" * char_budget, summary={"hits": 1}, chars=char_budget)
@@ -135,7 +135,8 @@ async def test_run_counters_never_move_backwards(migrated_settings: Settings) ->
     conversation_id, message_id, run_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     await fetch_value(
         migrated_settings,
-        "WITH c AS (INSERT INTO conversations (id, title) VALUES ($1, 't') RETURNING id)"
+        "WITH c AS (INSERT INTO conversations (id, owner_id, title) VALUES ($1, "
+        "'00000000-0000-4000-8000-00000000a11c', 't') RETURNING id)"
         " INSERT INTO messages (id, conversation_id, role, mode, content, status, citations,"
         " retrieved) SELECT $2, id, 'assistant', 'agent', '', 'streaming', '[]', '[]' FROM c",
         conversation_id,
@@ -243,7 +244,7 @@ class _CountingExecutor:
     def __init__(self) -> None:
         self.count = 0
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         self.count += 1
         await asyncio.sleep(0.05)
         return ToolOutcome(content="[]", summary={"hits": 0, "documents": []})

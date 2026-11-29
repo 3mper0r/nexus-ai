@@ -184,8 +184,9 @@ def parse_input(name: str, arguments: object) -> _Input | ToolOutcome:
 
 
 class ToolExecutor(Protocol):
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
-        """Run a validated call. Must not raise for expected failures."""
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
+        """Run a validated call for ``owner_id`` (from the run, never from the model).
+        Must only see that owner's documents. Must not raise for expected failures."""
         ...
 
 
@@ -231,22 +232,25 @@ class DatabaseToolExecutor:
         self._embedder_provider = embedder_provider
         self._settings = settings
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         if isinstance(call, SearchDocumentsInput):
-            return await self._search(call, char_budget)
+            return await self._search(call, char_budget, owner_id)
         if isinstance(call, ListDocumentsInput):
-            return await self._list(call)
+            return await self._list(call, owner_id)
         if isinstance(call, ReadPagesInput):
-            return await self._read(call, char_budget)
+            return await self._read(call, char_budget, owner_id)
         return error_outcome("unsupported tool", "unknown_tool")  # pragma: no cover
 
-    async def _search(self, call: SearchDocumentsInput, char_budget: int) -> ToolOutcome:
+    async def _search(
+        self, call: SearchDocumentsInput, char_budget: int, owner_id: uuid.UUID
+    ) -> ToolOutcome:
         embedder = self._embedder_provider.get()
         vector = await asyncio.to_thread(embedder.embed_query, call.query)
         async with self._sessionmaker() as session:
             hits = await search_chunks(
                 session,
                 vector,
+                owner_id=owner_id,
                 top_k=call.top_k or min(self._settings.rag_top_k, MAX_SEARCH_TOP_K),
                 ef_search=self._settings.search_ef_search,
                 embedding_model=embedder.model_id,
@@ -255,10 +259,10 @@ class DatabaseToolExecutor:
         documents = assemble_context(hits, char_budget=min(SEARCH_RESULT_CHARS, char_budget))
         return evidence_outcome(documents, empty_message="No matching passages found.")
 
-    async def _list(self, call: ListDocumentsInput) -> ToolOutcome:
+    async def _list(self, call: ListDocumentsInput, owner_id: uuid.UUID) -> ToolOutcome:
         statement = (
             select(Document.id, Document.filename, Document.page_count)
-            .where(Document.status == DocumentStatus.READY)
+            .where(Document.status == DocumentStatus.READY, Document.owner_id == owner_id)
             .order_by(Document.created_at.desc())
             .limit(MAX_LISTED_DOCUMENTS)
         )
@@ -276,9 +280,18 @@ class DatabaseToolExecutor:
             summary={"documents": documents[:20], "count": len(documents)},
         )
 
-    async def _read(self, call: ReadPagesInput, char_budget: int) -> ToolOutcome:
+    async def _read(
+        self, call: ReadPagesInput, char_budget: int, owner_id: uuid.UUID
+    ) -> ToolOutcome:
         async with self._sessionmaker() as session:
-            document = await session.get(Document, call.document_id)
+            document = (
+                await session.execute(
+                    select(Document).where(
+                        Document.id == call.document_id, Document.owner_id == owner_id
+                    )
+                )
+            ).scalar_one_or_none()
+            # Another user's id answers exactly like a missing one.
             if document is None or document.status != DocumentStatus.READY:
                 return error_outcome("no ready document with this id", "document_not_found")
             if call.page_start > document.page_count:

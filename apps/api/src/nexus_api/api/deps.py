@@ -13,6 +13,8 @@ from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from nexus_api.agent.service import AgentService
+from nexus_api.auth.service import AuthService
+from nexus_api.auth.session import Principal, authenticate
 from nexus_api.core.config import Settings
 from nexus_api.documents.ingestion import IngestionRunner
 from nexus_api.embeddings.provider import EmbedderProvider
@@ -68,6 +70,22 @@ def get_extraction_service(request: Request) -> ExtractionService:
     return extraction
 
 
+def get_auth_service(request: Request) -> AuthService:
+    auth: AuthService = request.app.state.auth_service
+    return auth
+
+
+async def require_user(request: Request) -> Principal:
+    """The validated session's principal (401/403 otherwise).
+
+    FastAPI evaluates a dependency once per request, so the router-level guard and a
+    handler parameter share one lookup. Nothing is cached on ``request.state``: some
+    ASGI stacks share that dict between requests, and a cached principal outlived its
+    revoked session (M5 audit finding).
+    """
+    return await authenticate(request, request.app.state.sessionmaker, request.app.state.settings)
+
+
 def get_tracing(request: Request) -> Tracing:
     tracing: Tracing = getattr(request.app.state, "tracing", DISABLED)
     return tracing
@@ -82,3 +100,5 @@ ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]
 AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
 ExtractionServiceDep = Annotated[ExtractionService, Depends(get_extraction_service)]
 TracingDep = Annotated[Tracing, Depends(get_tracing)]
+AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+CurrentUserDep = Annotated[Principal, Depends(require_user)]

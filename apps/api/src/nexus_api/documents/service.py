@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -88,6 +89,7 @@ async def accept_upload(
     runner: IngestionRunner,
     settings: Settings,
     *,
+    owner_id: uuid.UUID,
     filename: str | None,
     data: bytes,
 ) -> UploadOutcome:
@@ -105,7 +107,8 @@ async def accept_upload(
     # without a loaded model every accepted document would fail.
     active_model = runner.ensure_accepting()
 
-    existing = await repository.get_document_by_sha256(session, sha256)
+    # Dedup is per owner (M5): another user's copy of the same bytes is never returned.
+    existing = await repository.get_document_by_sha256(session, sha256, owner_id=owner_id)
     if existing is not None and not _needs_ingestion(existing, active_model):
         return UploadOutcome(document=existing, queued=False)
 
@@ -114,6 +117,7 @@ async def accept_upload(
         if existing is None:
             document = await repository.insert_pending_document(
                 session,
+                owner_id=owner_id,
                 filename=display_name,
                 sha256=sha256,
                 size_bytes=len(data),
@@ -121,7 +125,11 @@ async def accept_upload(
             )
         else:
             document = await repository.reset_for_reingestion(
-                session, existing.id, filename=display_name, from_status=existing.status
+                session,
+                existing.id,
+                owner_id=owner_id,
+                filename=display_name,
+                from_status=existing.status,
             )
         await session.commit()
     except BaseException:
@@ -131,7 +139,7 @@ async def accept_upload(
     if document is None:
         # Lost a race with a concurrent upload of the same bytes: report the winner.
         runner.release()
-        winner = await repository.get_document_by_sha256(session, sha256)
+        winner = await repository.get_document_by_sha256(session, sha256, owner_id=owner_id)
         if winner is None:  # pragma: no cover - the winner cannot vanish in between
             raise RuntimeError("deduplication race lost to a deleted document")
         return UploadOutcome(document=winner, queued=False)

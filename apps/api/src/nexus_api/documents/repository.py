@@ -3,6 +3,12 @@
 Transaction policy (ADR 0012): every function here is one short unit of work. No
 transaction is ever open while PDF text is extracted or embeddings are computed;
 the ingestion pipeline reads, works without a connection, then writes.
+
+Ownership (M5, ADR 0032): every request-scoped function takes ``owner_id`` as a
+required keyword and filters on it **in SQL**. Another user's document is
+indistinguishable from a missing one. Ingestion functions take a document id that
+came from an owned row (``accept_upload``) or from startup recovery; they never take
+ids from a request.
 """
 
 from __future__ import annotations
@@ -31,27 +37,44 @@ ACTIVE_STATUSES = (DocumentStatus.PENDING, DocumentStatus.PROCESSING)
 # --- Request-scoped operations (caller owns the session and commits) -------------
 
 
-async def get_document(session: AsyncSession, document_id: uuid.UUID) -> Document | None:
-    return await session.get(Document, document_id)
+async def get_document(
+    session: AsyncSession, document_id: uuid.UUID, *, owner_id: uuid.UUID
+) -> Document | None:
+    result = await session.execute(
+        select(Document).where(Document.id == document_id, Document.owner_id == owner_id)
+    )
+    return result.scalar_one_or_none()
 
 
-async def get_document_by_sha256(session: AsyncSession, sha256: str) -> Document | None:
-    result = await session.execute(select(Document).where(Document.sha256 == sha256))
+async def get_document_by_sha256(
+    session: AsyncSession, sha256: str, *, owner_id: uuid.UUID
+) -> Document | None:
+    result = await session.execute(
+        select(Document).where(Document.sha256 == sha256, Document.owner_id == owner_id)
+    )
     return result.scalar_one_or_none()
 
 
 async def insert_pending_document(
-    session: AsyncSession, *, filename: str, sha256: str, size_bytes: int, page_count: int
+    session: AsyncSession,
+    *,
+    owner_id: uuid.UUID,
+    filename: str,
+    sha256: str,
+    size_bytes: int,
+    page_count: int,
 ) -> Document | None:
     """Insert a new pending document; ``None`` if the same content already exists.
 
-    ``ON CONFLICT DO NOTHING`` makes concurrent uploads of identical bytes safe:
-    exactly one insert wins, the loser re-reads the winner's row.
+    ``ON CONFLICT DO NOTHING`` makes concurrent uploads of identical bytes by the same
+    owner safe: exactly one insert wins, the loser re-reads the winner's row. Another
+    owner's copy of the same bytes never conflicts (unique per ``(owner_id, sha256)``).
     """
     statement = (
         insert(Document)
         .values(
             id=uuid.uuid4(),
+            owner_id=owner_id,
             filename=filename,
             sha256=sha256,
             size_bytes=size_bytes,
@@ -59,7 +82,7 @@ async def insert_pending_document(
             status=DocumentStatus.PENDING,
             attempts=1,
         )
-        .on_conflict_do_nothing(index_elements=[Document.sha256])
+        .on_conflict_do_nothing(index_elements=[Document.owner_id, Document.sha256])
         .returning(Document)
     )
     result = await session.execute(statement)
@@ -70,6 +93,7 @@ async def reset_for_reingestion(
     session: AsyncSession,
     document_id: uuid.UUID,
     *,
+    owner_id: uuid.UUID,
     filename: str,
     from_status: DocumentStatus,
 ) -> Document | None:
@@ -82,7 +106,11 @@ async def reset_for_reingestion(
     """
     statement = (
         update(Document)
-        .where(Document.id == document_id, Document.status == from_status)
+        .where(
+            Document.id == document_id,
+            Document.owner_id == owner_id,
+            Document.status == from_status,
+        )
         .values(
             status=DocumentStatus.PENDING,
             error_code=None,
@@ -100,11 +128,17 @@ async def reset_for_reingestion(
     return document
 
 
-async def delete_document(session: AsyncSession, document_id: uuid.UUID) -> bool:
-    """Delete a document that is not being ingested (chunks cascade)."""
+async def delete_document(
+    session: AsyncSession, document_id: uuid.UUID, *, owner_id: uuid.UUID
+) -> bool:
+    """Delete an owned document that is not being ingested (chunks cascade)."""
     result = await session.execute(
         delete(Document)
-        .where(Document.id == document_id, Document.status.not_in(ACTIVE_STATUSES))
+        .where(
+            Document.id == document_id,
+            Document.owner_id == owner_id,
+            Document.status.not_in(ACTIVE_STATUSES),
+        )
         .returning(Document.id)
     )
     return result.scalar_one_or_none() is not None
@@ -130,13 +164,19 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
         raise InvalidCursorError("The pagination cursor is invalid.") from exc
 
 
-async def list_documents(session: AsyncSession, *, limit: int, cursor: str | None) -> DocumentPage:
+async def list_documents(
+    session: AsyncSession, *, owner_id: uuid.UUID, limit: int, cursor: str | None
+) -> DocumentPage:
     """Newest first, keyset-paginated on ``(created_at, id)``.
 
     Keyset pagination stays O(limit) at any depth and never skips or repeats rows
     when documents are inserted between page loads (unlike OFFSET).
     """
-    statement = select(Document).order_by(Document.created_at.desc(), Document.id.desc())
+    statement = (
+        select(Document)
+        .where(Document.owner_id == owner_id)
+        .order_by(Document.created_at.desc(), Document.id.desc())
+    )
     if cursor is not None:
         created_at, document_id = _decode_cursor(cursor)
         statement = statement.where(
@@ -273,6 +313,7 @@ async def search_chunks(
     session: AsyncSession,
     query_embedding: FloatMatrix,
     *,
+    owner_id: uuid.UUID,
     top_k: int,
     ef_search: int,
     embedding_model: str,
@@ -291,6 +332,8 @@ async def search_chunks(
       ``(document_id, ordinal)`` btree with an exact sort instead.)
     * Only chunks embedded by ``embedding_model`` are compared: vectors from
       different models live in unrelated spaces and their distances are meaningless.
+    * Only the owner's documents are searched (M5). ``document_ids`` narrows that set;
+      ids of other users' documents simply match nothing.
     """
     vector = np.asarray(query_embedding, dtype=np.float32)
     distance = Chunk.embedding.cosine_distance(vector).label("distance")
@@ -306,7 +349,7 @@ async def search_chunks(
             distance,
         )
         .join(Document, Document.id == Chunk.document_id)
-        .where(Document.embedding_model == embedding_model)
+        .where(Document.embedding_model == embedding_model, Document.owner_id == owner_id)
         .order_by(distance)
         .limit(top_k)
     )

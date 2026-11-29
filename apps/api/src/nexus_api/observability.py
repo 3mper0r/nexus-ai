@@ -277,12 +277,15 @@ class Tracing:
         """A root observation (a new trace), tagged with the current request id."""
         if self._client is None:
             return NOOP
-        request_id = structlog.contextvars.get_contextvars().get("request_id")
+        bound = structlog.contextvars.get_contextvars()
+        request_id = bound.get("request_id")
+        # The opaque user id (M5; never an email): traces can be filtered per account.
+        user_id = bound.get("user_id")
         try:
             raw = self._client.start_observation(
                 name=name,
                 as_type=kind,
-                metadata=clean_metadata({"request_id": request_id, **metadata}),
+                metadata=clean_metadata({"request_id": request_id, "user_id": user_id, **metadata}),
             )
         except Exception as exc:
             self.failed("start", exc)

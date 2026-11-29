@@ -1,12 +1,13 @@
 "use client";
 
+import { CsrfField } from "@/components/session-provider";
 import { useActionState } from "react";
 
 import {
   type ConversationActionState,
   createConversationAction,
   deleteConversationAction,
-} from "@/app/chat/actions";
+} from "@/app/(app)/chat/actions";
 
 const initial: ConversationActionState = { error: null };
 
@@ -14,6 +15,7 @@ export function NewConversationButton({ disabled = false }: { disabled?: boolean
   const [state, action, pending] = useActionState(createConversationAction, initial);
   return (
     <form action={action} className="space-y-1">
+      <CsrfField />
       <button
         type="submit"
         disabled={disabled || pending}
@@ -40,6 +42,7 @@ export function DeleteConversationButton({ id, title }: { id: string; title: str
       }}
       className="flex flex-col items-end gap-1"
     >
+      <CsrfField />
       <button
         type="submit"
         disabled={pending}

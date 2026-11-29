@@ -12,7 +12,7 @@ export function NavLink({ href, children }: { href: string; children: ReactNode 
     <Link
       href={href}
       aria-current={isActive ? "page" : undefined}
-      className={`whitespace-nowrap rounded-md px-2 py-1.5 transition-colors sm:px-3 ${
+      className={`whitespace-nowrap rounded-md px-3 py-1.5 transition-colors ${
         isActive
           ? "bg-accent-subtle text-accent"
           : "text-muted hover:bg-surface-raised hover:text-foreground"

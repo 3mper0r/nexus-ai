@@ -1,8 +1,9 @@
 "use client";
 
+import { CsrfField } from "@/components/session-provider";
 import { useActionState } from "react";
 
-import { type DeleteState, deleteAction } from "@/app/documents/actions";
+import { type DeleteState, deleteAction } from "@/app/(app)/documents/actions";
 
 export function DeleteButton({ id, filename, disabled }: { id: string; filename: string; disabled: boolean }) {
   const [state, formAction, pending] = useActionState(deleteAction.bind(null, id), {
@@ -19,6 +20,7 @@ export function DeleteButton({ id, filename, disabled }: { id: string; filename:
       }}
       className="flex flex-col items-end gap-1"
     >
+      <CsrfField />
       <button
         type="submit"
         disabled={disabled || pending}

@@ -17,7 +17,7 @@ from nexus_api import main as main_module
 from nexus_api.core.config import Settings
 from nexus_api.embeddings.base import Embedder
 from nexus_api.main import create_app
-from tests.conftest import ClientFactory, wait_until_accepting
+from tests.conftest import ClientFactory, authenticate_as, wait_until_accepting
 from tests.fakes import HashEmbedder, make_pdf
 
 pytestmark = pytest.mark.integration
@@ -149,6 +149,7 @@ async def test_upload_is_refused_while_the_model_is_loading(
 
     monkeypatch.setattr(main_module, "_load_default_embedder", slow_loader)
     app = create_app(migrated_settings)
+    authenticate_as(app)
     try:
         # LifespanManager directly: client_for would wait for the model to settle.
         async with LifespanManager(app, startup_timeout=10, shutdown_timeout=20):

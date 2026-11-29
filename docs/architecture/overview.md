@@ -1,4 +1,4 @@
-# Architecture overview (as of M4)
+# Architecture overview (as of M5)
 
 This document describes what is **implemented**. Planned components are listed
 separately and explicitly marked as such.
@@ -70,6 +70,15 @@ src/nexus_api/
 │   └── service.py       AgentService: admission, the run (own task), persistence, outcomes
 ├── extraction.py        structured key-fact extraction (output_config.format), ADR 0025
 ├── observability.py     M4: Tracing facade over Langfuse (off by default, metadata only), ADR 0028
+├── auth/                M5, ADR 0031 (no HTTP except session.py's Request helpers)
+│   ├── emails.py        one email normalisation (NFKC, lower-case, validated)
+│   ├── passwords.py     policy + Argon2id behind a semaphore; uniform verification
+│   ├── tokens.py        session token (only its SHA-256 is stored), derived CSRF token
+│   ├── throttle.py      bounded LRU failure windows (per account, per trusted IP)
+│   ├── repository.py    users, sessions: create, find, slide, revoke
+│   ├── service.py       register, login (fixation-safe), logout, password change
+│   └── session.py       Principal; Bearer + CSRF validation; trusted client IP
+├── admin.py             `nexus-admin`: create-user, set-password, list-users
 ├── mcp/                 M4, ADRs 0026-0027 (no HTTP)
 │   ├── server.py        FastMCP server: 3 read-only tools + 2 resources over the agent's executor
 │   ├── __main__.py      `nexus-mcp`: stdio entry point (logs to stderr)
@@ -252,6 +261,32 @@ POST /api/v1/documents/{id}/extract {focus?}
 
 Details: ADRs [0022](../decisions/0022-agent-orchestration-with-langgraph.md)–[0025](../decisions/0025-structured-extraction.md).
 
+## Accounts, ownership and the workspace (M5)
+
+```text
+ Browser ──(HttpOnly cookie nexus_session; CSRF token in the page)──▶ Next.js server
+   proxy.ts      optimistic: no cookie → /login?next=…; pre-sign-in CSRF cookie for forms
+   (auth) pages  login / register: Server Actions check the double-submit token, call the
+                 API, put the issued token in the cookie
+   (app) layout  /auth/me (once per render) → SessionProvider {email, csrf} → AppShell
+   every API call: Authorization: Bearer <cookie token>; mutations: X-CSRF-Token
+                   <the value the page submitted>; X-Nexus-Client-IP only behind
+                   TRUSTED_PROXY_HOPS trusted proxies
+        ▼
+ FastAPI  /api/v1: health + auth/{register,login,options} public; everything else under
+          require_user → Principal(user_id) from the validated session
+          non-GET: X-CSRF-Token must equal SHA-256("nexus-csrf:"+token) (403 otherwise)
+   services and repositories take owner_id (required keyword) → WHERE owner_id = … in SQL
+     documents (dedup per owner) · search / HNSW · conversations · RAG · agent runs ·
+     agent tools (execute(..., owner_id)) · extraction · /llm/status (own spend)
+   admission: one txn under the budget lock: owns conversation? · global day + user day
+     · turn + ledger row (user_id)
+   MCP child (delegated): owner per call in _meta["nexus/owner"]; external nexus-mcp:
+     NEXUS_MCP_USER resolved at start, else exit 2
+```
+
+Details: ADRs [0031](../decisions/0031-authentication-and-sessions.md)–[0035](../decisions/0035-product-ui-and-accessibility.md).
+
 ## MCP, tracing and evaluation (M4)
 
 ```text
@@ -352,7 +387,7 @@ src/
 
 ## CI (`.github/workflows/ci.yml`)
 
-Two parallel jobs on `ubuntu-24.04`:
+Three parallel jobs on `ubuntu-24.04`:
 
 * **backend**: Python from `.python-version`, uv 0.13.9 (via `astral-sh/setup-uv` pinned to the
   v10.4.0 commit SHA), `uv sync --locked`, ruff
@@ -362,6 +397,9 @@ Two parallel jobs on `ubuntu-24.04`:
   fake embedder is injected.
 * **frontend**: Node from `.nvmrc`, `npm ci`, ESLint, `next typegen && tsc`, `next build`
   (no backend available, by design).
+* **e2e** (M5): Playwright and axe against the production web build and the scripted
+  demo API (`tests.e2e.demo_app`: real sessions, ownership, retrieval, citations and SSE;
+  scripted models; hash embedder) on a throwaway `nexus_e2e` database. No API key.
 
 `.github/workflows/model.yml` (separate): downloads the pinned model (cached by revision)
 and runs `pytest -m model` (real-model tests and end-to-end ingestion/search) on manual
@@ -375,6 +413,6 @@ offline wire-format contract tests.
 
 ## Planned (not implemented)
 
-Authentication, a durable job queue and containerised API/web (M5); deployment with
-shared concurrency limits across processes (M6). MCP over HTTP is deferred until
-authentication exists (ADR 0026).
+Containerised API/web, HTTPS deployment, shared concurrency limits and login throttling
+across processes, a read-only database role for MCP, and a durable job queue (M6).
+MCP over HTTP with OAuth, MFA and email verification are not planned yet.

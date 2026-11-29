@@ -31,7 +31,7 @@ install: ## Install backend (uv, locked) and frontend (npm ci) dependencies
 	cd $(API_DIR) && uv sync --locked
 	cd $(WEB_DIR) && npm ci
 
-.PHONY: check-env
+.PHONY: check-env e2e admin security-mutants
 check-env:
 	@test -f $(ENV_FILE) || (echo "Missing .env. Run 'make env' first." && exit 1)
 
@@ -119,6 +119,15 @@ api-check: ## Backend: lint, format check, mypy, unit tests
 
 web-check: ## Frontend: lint, typecheck, production build
 	cd $(WEB_DIR) && npm run check
+
+e2e: check-env ## Browser end-to-end tests (Playwright + axe; scripted models, no API cost; needs `make db-up`)
+	cd $(WEB_DIR) && npx playwright test
+
+security-mutants: check-env ## Mutation testing of the security checks (test DB only; ~35 min); ARGS="M06 M15" selects
+	$(UV_RUN) python scripts/security_mutants.py $(ARGS)
+
+admin: check-env ## Account administration, e.g. make admin ARGS="set-password --email owner@localhost"
+	$(UV_RUN) nexus-admin $(ARGS)
 
 check: api-check web-check test-integration ## Everything CI runs (requires `make db-up`)
 

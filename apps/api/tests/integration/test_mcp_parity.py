@@ -8,6 +8,7 @@ round trip itself: schema, validation, structured results, evidence rebuilding.
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -21,13 +22,15 @@ from nexus_api.db.engine import create_engine, create_sessionmaker
 from nexus_api.embeddings.provider import EmbedderProvider
 from nexus_api.llm.generator import CitationRef
 from nexus_api.mcp.client import McpToolExecutor
-from nexus_api.mcp.server import build_server
+from nexus_api.mcp.server import McpScope, build_server
+from tests.conftest import TEST_USER_ID, principal_for
 from tests.fakes import HashEmbedder, ScriptedAgentModel, agent_turn
 from tests.integration.harness import (
     Event,
     Serve,
     ask_sse,
     clean_chat_tables,
+    fetch_value,
     get_messages,
     ingest_pdf,
     make_serve,
@@ -120,7 +123,9 @@ async def test_mcp_backend_behaves_exactly_like_direct_execution(
     direct, direct_message = await _run(serve, None, pages)
 
     await clean_chat_tables(migrated_settings)
-    mcp = McpToolExecutor.in_memory(build_server(db_executor, max_result_chars=12_000))
+    mcp = McpToolExecutor.in_memory(
+        build_server(db_executor, max_result_chars=12_000, scope=McpScope.delegated())
+    )
     await mcp.start()
     try:
         via_mcp, mcp_message = await _run(serve, mcp, pages)
@@ -159,7 +164,9 @@ async def test_resources_read_the_real_library(
     async with serve(None) as (_, client):
         document_id = await ingest_pdf(client, "Page one text.", "Second page here.")
 
-    async with Client(build_server(db_executor, max_result_chars=12_000)) as mcp:
+    async with Client(
+        build_server(db_executor, max_result_chars=12_000, scope=McpScope.external(TEST_USER_ID))
+    ) as mcp:
         listed = json.loads((await mcp.read_resource("nexus://documents"))[0].text)
         page = (await mcp.read_resource(f"nexus://documents/{document_id}/pages/2"))[0].text
         missing = await mcp.call_tool(
@@ -206,7 +213,9 @@ async def test_limits_apply_identically_through_mcp(
     direct, direct_message = await _run(serve, None, pages, _greedy_script, **limits)
 
     await clean_chat_tables(migrated_settings)
-    mcp = McpToolExecutor.in_memory(build_server(db_executor, max_result_chars=12_000))
+    mcp = McpToolExecutor.in_memory(
+        build_server(db_executor, max_result_chars=12_000, scope=McpScope.delegated())
+    )
     await mcp.start()
     try:
         via_mcp, mcp_message = await _run(serve, mcp, pages, _greedy_script, **limits)
@@ -223,3 +232,50 @@ async def test_limits_apply_identically_through_mcp(
     assert direct_text <= limits["agent_max_tool_result_chars"]
     assert [c[2:] for c in via_mcp["citations"]] == [c[2:] for c in direct["citations"]]
     assert mcp_message["agent"]["tool_calls"] == direct_message["agent"]["tool_calls"] == 2
+
+
+async def test_mcp_backend_keeps_users_apart(
+    serve: Serve, migrated_settings: Settings, db_executor: DatabaseToolExecutor
+) -> None:
+    """The API's MCP child receives the run's owner as request metadata (ADR 0033):
+    user B's agent, on the MCP backend, cannot list, search or read user A's document."""
+    async with serve(None) as (_, client):  # user A (the test user) owns the document
+        a_doc = await ingest_pdf(client, "Glaciers carve deep valleys over centuries.")
+    b = uuid.uuid4()
+    await fetch_value(
+        migrated_settings, "INSERT INTO users (id, email) VALUES ($1, $2)", b, f"{b.hex[:8]}@b.test"
+    )
+
+    def script(index: int, messages: list[BaseMessage], choice: str) -> list[Any]:
+        if index == 0:
+            return agent_turn(
+                "Looking.",
+                tool_calls=[
+                    ("list_documents", {"filename_contains": None}),
+                    ("search_documents", {"query": "glaciers", "document_ids": None, "top_k": 3}),
+                    ("read_pages", {"document_id": a_doc, "page_start": 1, "page_end": 1}),
+                ],
+            )
+        return agent_turn("Nothing found.")
+
+    mcp = McpToolExecutor.in_memory(
+        build_server(db_executor, max_result_chars=12_000, scope=McpScope.delegated())
+    )
+    await mcp.start()
+    try:
+        async with serve(
+            None,
+            agent_model=ScriptedAgentModel(script),
+            tool_executor=mcp,
+            principal=principal_for(b, "b@b.test"),
+        ) as (_, client):
+            conversation_id = await new_conversation(client)
+            _, events, _ = await ask_sse(client, conversation_id, "Glaciers?", mode="agent")
+    finally:
+        await mcp.aclose()
+
+    results = {d["name"]: d for n, d in events if n == "tool_result"}
+    assert results["list_documents"]["summary"]["count"] == 0
+    assert results["search_documents"]["summary"]["hits"] == 0
+    assert results["read_pages"]["status"] == "error"
+    assert not [d for n, d in events if n == "citation"]

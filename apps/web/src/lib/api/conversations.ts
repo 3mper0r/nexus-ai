@@ -23,18 +23,20 @@ export function getConversation(id: string) {
   });
 }
 
-export function createConversation() {
+export function createConversation(csrf: string) {
   return apiRequest<ConversationSummary>("/api/v1/conversations", {
     method: "POST",
+    csrf,
     body: {},
     guard: isConversationSummary,
     acceptStatuses: [201],
   });
 }
 
-export function deleteConversation(id: string) {
+export function deleteConversation(id: string, csrf: string) {
   return apiRequest<null>(`/api/v1/conversations/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    csrf,
     acceptStatuses: [204],
   });
 }

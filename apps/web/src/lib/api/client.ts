@@ -1,6 +1,7 @@
 import "server-only";
 
 import { getServerEnv } from "@/lib/env.server";
+import { getSessionToken, trustedClientIp, userAgent } from "@/lib/session.server";
 
 import { type ApiResult, type Guard, isApiErrorBody } from "./types";
 
@@ -15,6 +16,16 @@ type RequestOptions<T> = {
   requestId?: string;
   /** Overrides API_TIMEOUT_MS for slow operations such as uploads. */
   timeoutMs?: number;
+  /**
+   * The CSRF token **submitted by the page** for a state-changing request (M5). It is
+   * forwarded as X-CSRF-Token; it is never derived from the session cookie here, or a
+   * forged cross-site submission would pass.
+   */
+  csrf?: string | null;
+  /** Send the session cookie's token (default). False for sign-in and sign-up. */
+  authenticated?: boolean;
+  /** An explicit token instead of the cookie (right after sign-in). */
+  sessionToken?: string;
 };
 
 /**
@@ -36,6 +47,9 @@ export async function apiRequest<T>(
     acceptStatuses = [200],
     requestId,
     timeoutMs = apiTimeoutMs,
+    csrf,
+    authenticated = true,
+    sessionToken,
   } = options;
   const url = new URL(path, apiBaseUrl);
   const started = performance.now();
@@ -43,6 +57,13 @@ export async function apiRequest<T>(
 
   const headers: Record<string, string> = { Accept: "application/json" };
   if (requestId) headers["X-Request-ID"] = requestId;
+  const token = sessionToken ?? (authenticated ? await getSessionToken() : undefined);
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (csrf) headers["X-CSRF-Token"] = csrf;
+  const clientIp = await trustedClientIp();
+  if (clientIp) headers["X-Nexus-Client-IP"] = clientIp;
+  const agent = await userAgent();
+  if (agent) headers["User-Agent"] = agent;
   let payload: BodyInit | undefined;
   if (body instanceof FormData) {
     payload = body; // fetch sets the multipart boundary itself

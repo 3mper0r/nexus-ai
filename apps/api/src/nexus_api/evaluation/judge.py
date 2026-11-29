@@ -122,7 +122,8 @@ class _Guard:
     ) -> None:
         self._budget = budget
         self._sessionmaker = sessionmaker
-        self._daily = Decimal(str(settings.llm_daily_budget_usd))
+        # Evaluation spend belongs to no user: global budget only (ADR 0030/0032).
+        self._daily = repository.Budget(daily_usd=Decimal(str(settings.llm_daily_budget_usd)))
         self._pending: dict[int, tuple[uuid.UUID, float]] = {}
         self.calls = 0
         self.cost_usd = 0.0  # this guard's share of the budget (worst case while pending)
@@ -153,7 +154,7 @@ class _Guard:
                 kind="eval",
                 model=JUDGE_MODEL,
                 reservation_usd=Decimal(str(worst)),
-                budget_usd=self._daily,
+                budget=self._daily,
             )
         except repository.BudgetExceededError as exc:
             raise self._refuse("the daily API budget is used up") from exc

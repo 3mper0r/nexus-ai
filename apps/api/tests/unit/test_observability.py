@@ -280,3 +280,22 @@ def test_normal_endings_keep_the_default_level(make_settings: SettingsFactory) -
         "answer.no_context": None,
         "answer.truncated": "WARNING",
     }
+
+
+def test_traces_carry_the_opaque_user_id_never_the_email(make_settings: SettingsFactory) -> None:
+    """M5 audit: the plan promised per-account trace filtering; the id comes from the
+    structlog context bound by the session check."""
+    import structlog
+
+    exporter = InMemorySpanExporter()
+    tracing = Tracing(_traced(make_settings), span_exporter=exporter)
+    user_id = str(uuid.uuid4())
+    structlog.contextvars.bind_contextvars(user_id=user_id)
+    try:
+        tracing.start("chat.answer").end()
+    finally:
+        structlog.contextvars.unbind_contextvars("user_id")
+    tracing.flush()
+    attrs = _attributes(exporter)["chat.answer"]
+    assert json.loads(attrs["langfuse.observation.metadata.user_id"]) == user_id
+    assert "@" not in json.dumps(attrs)

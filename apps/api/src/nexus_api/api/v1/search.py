@@ -10,7 +10,7 @@ from typing import Annotated
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, StringConstraints
 
-from nexus_api.api.deps import DbSessionDep, EmbedderProviderDep, SettingsDep
+from nexus_api.api.deps import CurrentUserDep, DbSessionDep, EmbedderProviderDep, SettingsDep
 from nexus_api.core.errors import AppError, ErrorResponse
 from nexus_api.documents.repository import search_chunks
 
@@ -58,6 +58,7 @@ async def search(
     session: DbSessionDep,
     provider: EmbedderProviderDep,
     settings: SettingsDep,
+    user: CurrentUserDep,
 ) -> SearchResponse:
     if request.top_k > settings.search_top_k_max:
         raise TopKTooLargeError(f"top_k must be at most {settings.search_top_k_max}.")
@@ -68,6 +69,7 @@ async def search(
     hits = await search_chunks(
         session,
         query_vector,
+        owner_id=user.user_id,
         top_k=request.top_k,
         ef_search=settings.search_ef_search,
         embedding_model=embedder.model_id,

@@ -20,11 +20,12 @@ export function listDocuments(options: { limit?: number; cursor?: string } = {})
 }
 
 /** 202 = accepted for ingestion, 200 = identical file already known (deduplicated). */
-export function uploadDocument(file: File, requestId?: string) {
+export function uploadDocument(file: File, csrf: string, requestId?: string) {
   const form = new FormData();
   form.set("file", file, file.name);
   return apiRequest<DocumentOut>("/api/v1/documents", {
     method: "POST",
+    csrf,
     body: form,
     guard: isDocumentOut,
     acceptStatuses: [200, 202],
@@ -33,17 +34,19 @@ export function uploadDocument(file: File, requestId?: string) {
   });
 }
 
-export function deleteDocument(id: string) {
+export function deleteDocument(id: string, csrf: string) {
   return apiRequest<null>(`/api/v1/documents/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    csrf,
     acceptStatuses: [204],
   });
 }
 
 /** Structured extraction (M3): calls Claude, so it can take tens of seconds. */
-export function extractFacts(id: string, focus: string | null) {
+export function extractFacts(id: string, focus: string | null, csrf: string) {
   return apiRequest<ExtractionResult>(`/api/v1/documents/${encodeURIComponent(id)}/extract`, {
     method: "POST",
+    csrf,
     body: { focus },
     guard: isExtractionResult,
     timeoutMs: 130_000,

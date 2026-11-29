@@ -273,6 +273,8 @@ export type LlmStatus = {
     tool_backend?: ToolBackendStatus; // M4
   };
   extraction: { configured: boolean; char_budget: number };
+  /** M5: the signed-in user's own spend against their daily cap. */
+  user?: { daily_budget_usd: number; spent_today_usd: number | null; remaining_today_usd: number | null };
   tracing?: TracingStatus; // M4: optional, so an older API still parses
   evaluation?: { budget_usd: number };
 };
@@ -551,4 +553,61 @@ export function parseStreamEvent(name: string, raw: string): StreamEvent | null 
     default:
       return null;
   }
+}
+
+// --- Accounts (M5) -------------------------------------------------------------------
+
+export type SessionUser = { id: string; email: string };
+
+/** Returned once by sign-in/sign-up: the token goes into the HttpOnly cookie. */
+export type IssuedSession = { user: SessionUser; session_token: string; csrf_token: string };
+
+export type Me = { user: SessionUser; csrf_token: string; registration_open: boolean };
+
+export type ActiveSession = {
+  id: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  user_agent: string | null;
+  current: boolean;
+};
+
+function isSessionUser(value: unknown): value is SessionUser {
+  return isRecord(value) && typeof value.id === "string" && typeof value.email === "string";
+}
+
+export function isIssuedSession(value: unknown): value is IssuedSession {
+  return (
+    isRecord(value) &&
+    isSessionUser(value.user) &&
+    typeof value.session_token === "string" &&
+    typeof value.csrf_token === "string"
+  );
+}
+
+export function isMe(value: unknown): value is Me {
+  return (
+    isRecord(value) &&
+    isSessionUser(value.user) &&
+    typeof value.csrf_token === "string" &&
+    typeof value.registration_open === "boolean"
+  );
+}
+
+export function isActiveSessionList(value: unknown): value is ActiveSession[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (s) =>
+        isRecord(s) &&
+        typeof s.id === "string" &&
+        typeof s.last_seen_at === "string" &&
+        typeof s.current === "boolean",
+    )
+  );
+}
+
+export function isAuthOptions(value: unknown): value is { registration_open: boolean } {
+  return isRecord(value) && typeof value.registration_open === "boolean";
 }

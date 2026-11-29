@@ -51,7 +51,7 @@ from nexus_api.agent.tools import (
     evidence_outcome,
 )
 from nexus_api.core.config import Settings
-from nexus_api.mcp.server import McpEvidence, McpListing
+from nexus_api.mcp.server import OWNER_META_KEY, McpEvidence, McpListing
 from nexus_api.rag.context import ContextDocument, Passage
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -151,7 +151,8 @@ class McpToolExecutor:
         transport = StdioTransport(
             command=sys.executable,
             args=["-m", "nexus_api.mcp"],
-            env=child_environment(settings=settings),
+            # Delegated: the child takes the owner per call from _meta (ADR 0033).
+            env=child_environment(settings=settings) | {"NEXUS_MCP_MODE": "delegated"},
             keep_alive=False,
         )
         return cls(Client(transport), call_timeout_seconds=settings.mcp_call_timeout_seconds)
@@ -212,12 +213,18 @@ class McpToolExecutor:
             except Exception as exc:  # closing must never fail the caller
                 logger.warning("mcp_close_failed", error_type=type(exc).__name__)
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         name = TOOL_NAMES[type(call)]
         if name not in self._usable:
             return error_outcome("this tool is unavailable", "tool_unavailable")
+        # The owner travels as request metadata from the run's validated session, never
+        # as a tool argument the model could set (ADR 0033).
         result = await self._client.call_tool(
-            name, call.model_dump(mode="json"), raise_on_error=False, timeout=self._timeout
+            name,
+            call.model_dump(mode="json"),
+            raise_on_error=False,
+            timeout=self._timeout,
+            meta={OWNER_META_KEY: str(owner_id)},
         )
         if result.is_error:
             text = " ".join(getattr(c, "text", "") for c in result.content).strip()

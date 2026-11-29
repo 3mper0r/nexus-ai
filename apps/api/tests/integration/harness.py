@@ -17,7 +17,7 @@ from fastapi import FastAPI
 
 from nexus_api.core.config import Settings
 from nexus_api.main import create_app
-from tests.conftest import wait_until, wait_until_accepting
+from tests.conftest import authenticate_as, wait_until, wait_until_accepting
 from tests.fakes import HashEmbedder, make_pdf
 
 Event = tuple[str, dict[str, Any]]
@@ -55,6 +55,7 @@ def make_serve(migrated_settings: Settings) -> Serve:
         extractor: Any = None,
         tracing: Any = None,
         embedder: Any = None,
+        principal: Any = None,
         **overrides: Any,
     ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
         unknown = set(overrides) - set(Settings.model_fields)
@@ -69,6 +70,8 @@ def make_serve(migrated_settings: Settings) -> Serve:
             extractor=extractor,
             tracing=tracing,
         )
+        # The fixed test user (or ``principal``); real sign-in is tested separately.
+        authenticate_as(app, principal)
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, lifespan="on")
         )

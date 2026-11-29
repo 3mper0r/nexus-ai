@@ -1,9 +1,10 @@
 "use client";
 
+import { CsrfField } from "@/components/session-provider";
 import Link from "next/link";
 import { type ReactNode, useActionState, useState } from "react";
 
-import { type ExtractState, extractAction } from "@/app/documents/actions";
+import { type ExtractState, extractAction } from "@/app/(app)/documents/actions";
 
 /**
  * "Key facts": structured extraction with Claude (M3). Every fact carries a page that
@@ -70,6 +71,7 @@ function ExtractFacts({
       className="w-full space-y-3 rounded-md border border-border bg-canvas/60 p-3 sm:basis-full"
     >
       <form action={formAction} className="flex flex-wrap items-end gap-2">
+      <CsrfField />
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted">
           Focus (optional)
           <input

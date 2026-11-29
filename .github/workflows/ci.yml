@@ -119,3 +119,87 @@ jobs:
       # No backend is running here: the build must not depend on one.
       - name: Production build
         run: npm run build
+
+  e2e:
+    # M5 (ADR 0035): the real web app and API in a browser. No API key, no paid calls:
+    # the API runs tests.e2e.demo_app (scripted models, deterministic embedder) against a
+    # throwaway nexus_e2e database. Authentication, ownership and CSRF are real.
+    name: Browser end-to-end (Playwright · axe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/web
+
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17-bookworm
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: nexus-ci-only
+          POSTGRES_DB: nexus
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d nexus"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      CI: "1"
+      APP_ENV: test
+      LOG_FORMAT: json
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5434"
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: nexus-ci-only
+      POSTGRES_DB: nexus
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python (from .python-version)
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: apps/api/uv.lock
+
+      - name: Install backend dependencies (locked)
+        working-directory: apps/api
+        run: uv sync --locked
+
+      - name: Set up Node.js (from .nvmrc)
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install frontend dependencies (locked)
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      # The API reads the job's environment; the env file only has to exist (no secrets).
+      - name: Environment file from the template
+        working-directory: .
+        run: cp .env.example .env
+
+      - name: Playwright
+        run: npx playwright test
+
+      - name: Report (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report
+          retention-days: 7

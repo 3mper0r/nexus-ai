@@ -277,8 +277,9 @@ async def test_startup_recovers_documents_orphaned_by_a_crash(
     for status in ("pending", "processing"):
         await _execute(
             migrated_settings,
-            "INSERT INTO documents (id, filename, sha256, size_bytes, page_count, status, attempts)"
-            " VALUES ($1, 'orphan.pdf', $2, 10, 1, $3, 1)",
+            "INSERT INTO documents (id, owner_id, filename, sha256, size_bytes, page_count,"
+            " status, attempts) VALUES ($1, "
+            "'00000000-0000-4000-8000-00000000a11c', 'orphan.pdf', $2, 10, 1, $3, 1)",
             uuid.uuid4(),
             uuid.uuid4().hex * 2,
             status,
@@ -369,8 +370,9 @@ async def _insert_document_with_vectors(
     async with engine.begin() as connection:
         await connection.execute(
             text(
-                "INSERT INTO documents (id, filename, sha256, size_bytes, page_count, status,"
-                " attempts, embedding_model, chunk_count) VALUES (:id, 'bulk.pdf', :sha, 1, 1,"
+                "INSERT INTO documents (id, owner_id, filename, sha256, size_bytes, page_count,"
+                " status, attempts, embedding_model, chunk_count) VALUES (:id, "
+                "'00000000-0000-4000-8000-00000000a11c', 'bulk.pdf', :sha, 1, 1,"
                 " 'ready', 1, :model, :n)"
             ),
             {"id": document_id, "sha": uuid.uuid4().hex * 2, "model": model, "n": len(vectors)},
@@ -476,16 +478,18 @@ async def test_schema_constraints_reject_invalid_rows(migrated_settings: Setting
     with pytest.raises(asyncpg.CheckViolationError):
         await _execute(
             migrated_settings,
-            "INSERT INTO documents (id, filename, sha256, size_bytes, page_count, status, attempts)"
-            " VALUES ($1, 'x', $2, 1, 1, 'exploded', 1)",
+            "INSERT INTO documents (id, owner_id, filename, sha256, size_bytes, page_count,"
+            " status, attempts) VALUES ($1, "
+            "'00000000-0000-4000-8000-00000000a11c', 'x', $2, 1, 1, 'exploded', 1)",
             uuid.uuid4(),
             "a" * 64,
         )
     with pytest.raises(asyncpg.CheckViolationError):
         await _execute(
             migrated_settings,
-            "INSERT INTO documents (id, filename, sha256, size_bytes, page_count, status, attempts)"
-            " VALUES ($1, 'x', $2, 1, 0, 'pending', 1)",
+            "INSERT INTO documents (id, owner_id, filename, sha256, size_bytes, page_count,"
+            " status, attempts) VALUES ($1, "
+            "'00000000-0000-4000-8000-00000000a11c', 'x', $2, 1, 0, 'pending', 1)",
             uuid.uuid4(),
             "b" * 64,
         )

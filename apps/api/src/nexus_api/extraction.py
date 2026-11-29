@@ -262,7 +262,10 @@ class ExtractionService:
     def char_budget(self) -> int:
         return self._settings.extract_context_char_budget
 
-    async def extract(self, document_id: uuid.UUID, focus: str | None) -> ExtractionResult:
+    async def extract(
+        self, document_id: uuid.UUID, focus: str | None, *, owner_id: uuid.UUID
+    ) -> ExtractionResult:
+        """``owner_id`` comes from the session: another user's document is a 404."""
         if self._extractor is None:
             raise LlmNotConfiguredError(
                 "Extraction needs an Anthropic API key (ANTHROPIC_API_KEY)."
@@ -280,7 +283,9 @@ class ExtractionService:
         )
         trace.content(input=focus)
         try:
-            result = await self._extract(self._extractor, document_id, focus, trace)
+            result = await self._extract(
+                self._extractor, document_id, focus, trace, owner_id=owner_id
+            )
         except BaseException as exc:
             trace.end_for(exc)
             raise
@@ -304,10 +309,18 @@ class ExtractionService:
         document_id: uuid.UUID,
         focus: str | None,
         trace: Observation = NOOP,
+        *,
+        owner_id: uuid.UUID,
     ) -> ExtractionResult:
         settings = self._settings
         async with self._sessionmaker() as session:
-            document = await session.get(Document, document_id)
+            document = (
+                await session.execute(
+                    select(Document).where(
+                        Document.id == document_id, Document.owner_id == owner_id
+                    )
+                )
+            ).scalar_one_or_none()
             if document is None:
                 raise DocumentNotFoundError("Document not found.")
             if document.status != DocumentStatus.READY:
@@ -345,13 +358,11 @@ class ExtractionService:
                 kind="extract",
                 model=model,
                 reservation_usd=reservation,
-                budget_usd=Decimal(str(settings.llm_daily_budget_usd)),
+                budget=repository.Budget.for_user(settings, owner_id),
             )
         except repository.BudgetExceededError as exc:
             raise LlmBudgetExceededError(
-                f"The daily API budget (${settings.llm_daily_budget_usd:.2f}) is used up. "
-                "It resets at midnight UTC.",
-                headers={"Retry-After": str(_seconds_until_utc_midnight())},
+                exc.message(), headers={"Retry-After": str(_seconds_until_utc_midnight())}
             ) from exc
 
         # No database connection is held from here until the settlement below.

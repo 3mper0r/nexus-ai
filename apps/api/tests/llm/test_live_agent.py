@@ -87,7 +87,7 @@ class MemoryExecutor:
             ],
         )
 
-    async def execute(self, call: _Input, *, char_budget: int) -> ToolOutcome:
+    async def execute(self, call: _Input, *, char_budget: int, owner_id: uuid.UUID) -> ToolOutcome:
         self.calls.append(type(call).__name__)
         if isinstance(call, ListDocumentsInput):
             listing = [
@@ -139,6 +139,7 @@ async def _run(
     runner = AgentRunner(
         model=model,
         executor=executor,
+        owner_id=uuid.uuid4(),
         accounting=accounting,
         limits=limits,
         first_usage_id=uuid.uuid4(),

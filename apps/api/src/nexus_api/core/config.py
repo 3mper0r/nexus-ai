@@ -137,6 +137,27 @@ class Settings(BaseSettings):
     # --- Evaluation (M4, ADR 0030): hard cap per evaluation run.
     eval_budget_usd: float = Field(default=0.50, gt=0, le=10)
 
+    # --- Accounts and sessions (M5, ADR 0031)
+    session_ttl_days: int = Field(default=7, ge=1, le=90)  # sliding
+    session_absolute_days: int = Field(default=30, ge=1, le=365)
+    # None: open sign-up except in production.
+    registration_enabled: bool | None = None
+    # Owner of the data that existed before accounts (migration 0007); no credentials.
+    bootstrap_owner_email: str = "owner@localhost"
+    # Per-user daily cap (M5, ADR 0032), inside the global LLM_DAILY_BUDGET_USD.
+    user_daily_budget_usd: float = Field(default=0.50, ge=0, le=1000)
+    # TCP peers allowed to state the client IP (X-Nexus-Client-IP): our Next.js server.
+    trusted_proxy_ips: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    login_max_failures_per_account: int = Field(default=5, ge=1, le=100)
+    login_max_failures_per_ip: int = Field(default=50, ge=1, le=10_000)
+    login_window_seconds: int = Field(default=900, ge=10, le=86_400)
+    login_throttle_max_keys: int = Field(default=10_000, ge=100, le=1_000_000)
+    password_hash_concurrency: int = Field(default=4, ge=1, le=64)
+    # External stdio MCP clients act as exactly this user (M5, ADR 0033); required.
+    nexus_mcp_user: str | None = None
+    # Set only by the API for its own child (delegated: owner per call in _meta).
+    nexus_mcp_mode: Literal["external", "delegated"] = "external"
+
     # --- Structured extraction (M3, ADR 0025)
     extract_context_char_budget: int = Field(default=24_000, ge=1_000, le=200_000)
     extract_max_output_tokens: int = Field(default=2048, ge=256, le=16_000)
@@ -162,6 +183,13 @@ class Settings(BaseSettings):
                 raise ValueError(f"invalid CORS origin {origin!r}: must not contain a path")
         return origins
 
+    @field_validator("trusted_proxy_ips", mode="before")
+    @classmethod
+    def _split_proxies(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
     @field_validator("embedding_model_revision")
     @classmethod
     def _validate_revision(cls, revision: str) -> str:
@@ -173,6 +201,8 @@ class Settings(BaseSettings):
     def _validate_production(self) -> Settings:
         if self.app_env == "production" and self.log_format != "json":
             raise ValueError("LOG_FORMAT must be 'json' when APP_ENV is 'production'")
+        if self.session_absolute_days < self.session_ttl_days:
+            raise ValueError("SESSION_ABSOLUTE_DAYS must be >= SESSION_TTL_DAYS")
         return self
 
     @model_validator(mode="after")
@@ -236,3 +266,9 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def registration_open(self) -> bool:
+        if self.registration_enabled is None:
+            return not self.is_production
+        return self.registration_enabled

@@ -29,12 +29,15 @@ from nexus_api.db.models import (
 )
 from nexus_api.rag.repository import (
     BUDGET_LOCK_KEY,
+    Budget,
     BudgetExceededError,
     ConversationBusyError,
+    ConversationNotOwnedError,
+    check_budget,
     has_streaming_message,
     insert_turn,
+    owns_conversation,
     reserve_usage,
-    spent_today,
 )
 
 
@@ -52,21 +55,22 @@ async def admit_run(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     conversation_id: uuid.UUID,
+    owner_id: uuid.UUID,
     question: str,
     model: str,
     run_id: uuid.UUID,
     first_usage_id: uuid.UUID,
     reservation_usd: Decimal,
-    budget_usd: Decimal,
+    budget: Budget,
     limits: dict[str, Any],
 ) -> AdmittedRun:
     async with sessionmaker() as session, session.begin():
         await _lock(session)
+        if not await owns_conversation(session, conversation_id, owner_id):
+            raise ConversationNotOwnedError
         if await has_streaming_message(session, conversation_id):
             raise ConversationBusyError
-        spent = await spent_today(session)
-        if spent + reservation_usd > budget_usd:
-            raise BudgetExceededError(spent, budget_usd)
+        await check_budget(session, budget, reservation_usd)
         user_id, assistant_id = await insert_turn(session, conversation_id, question, mode="agent")
         session.add(
             Message(
@@ -88,6 +92,7 @@ async def admit_run(
                 kind="agent",
                 run_id=run_id,
                 reserved_cost_usd=reservation_usd,
+                user_id=budget.user_id,
             )
         )
         await session.flush()
@@ -109,7 +114,7 @@ async def reserve_call(
     run_id: uuid.UUID,
     model: str,
     reservation_usd: Decimal,
-    budget_usd: Decimal,
+    budget: Budget,
 ) -> uuid.UUID:
     try:
         return await reserve_usage(
@@ -117,7 +122,7 @@ async def reserve_call(
             kind="agent",
             model=model,
             reservation_usd=reservation_usd,
-            budget_usd=budget_usd,
+            budget=budget,
             run_id=run_id,
         )
     except BudgetExceededError as exc:
