@@ -27,8 +27,10 @@ _LIVE_ANTHROPIC_API_KEY = os.environ.pop("ANTHROPIC_API_KEY", None)
 
 
 @pytest.fixture(scope="session")
-def live_anthropic_api_key() -> str | None:
-    return _LIVE_ANTHROPIC_API_KEY or None
+def live_anthropic_api_key() -> SecretStr | None:
+    # A SecretStr, never a str: pytest prints a failing test's arguments, and a plain
+    # string put the real key into the failure output (M4 audit finding).
+    return SecretStr(_LIVE_ANTHROPIC_API_KEY) if _LIVE_ANTHROPIC_API_KEY else None
 
 
 ClientFactory = Callable[[FastAPI], AbstractAsyncContextManager[httpx.AsyncClient]]

@@ -106,10 +106,10 @@ test-integration: check-env ## Backend integration tests (requires `make db-up`;
 	$(UV_RUN) pytest -m "integration and not model and not llm"
 
 test-model: check-env ## Real embedding model tests (requires `make models` and `make db-up`)
-	$(UV_RUN) pytest -m model
+	$(UV_RUN) pytest -m "model and not eval"
 
 test-llm: check-env ## Live Anthropic API tests (needs ANTHROPIC_API_KEY in .env; costs a few cents)
-	$(UV_RUN) pytest -m llm
+	$(UV_RUN) pytest -m "llm and not eval"
 
 test: check-env ## Backend unit + integration tests (requires `make db-up`; no model, no API)
 	$(UV_RUN) pytest -m "not model and not llm"
@@ -121,3 +121,40 @@ web-check: ## Frontend: lint, typecheck, production build
 	cd $(WEB_DIR) && npm run check
 
 check: api-check web-check test-integration ## Everything CI runs (requires `make db-up`)
+
+# --- Optional local Langfuse (M4, ADR 0028); tracing stays off unless TRACING_ENABLED=true ---
+LF_COMPOSE := docker compose -f infra/langfuse/compose.yaml --env-file infra/langfuse/.env
+
+.PHONY: observability-init observability-up observability-down observability-logs
+observability-init: ## Generate infra/langfuse/.env (secrets + project API keys), once
+	@sh infra/langfuse/init-env.sh
+
+observability-up: ## Start local Langfuse (UI http://127.0.0.1:3100); needs observability-init
+	@test -f infra/langfuse/.env || (echo "Run 'make observability-init' first." && exit 1)
+	$(LF_COMPOSE) up -d --wait
+
+observability-down: ## Stop local Langfuse (data kept in nexus-langfuse volumes)
+	$(LF_COMPOSE) down
+
+observability-logs: ## Follow Langfuse web/worker logs
+	$(LF_COMPOSE) logs -f langfuse-web langfuse-worker
+
+# --- Evaluation (M4, ADR 0029/0030) ---------------------------------------------------
+EVAL_RESULTS := $(CURDIR)/eval/results
+EVAL_STAMP := $(shell date -u +%Y%m%dT%H%M%SZ)
+
+.PHONY: eval-manifest eval-retrieval eval-answers
+eval-manifest: ## Re-pin eval/dataset/manifest.json after a deliberate dataset change
+	cd $(API_DIR) && uv run python -c "from nexus_api.evaluation.dataset import Dataset, default_root; Dataset(default_root()).write_manifest()"
+
+eval-retrieval: check-env ## Retrieval metrics (offline: real model + DB, no API); report in eval/results/
+	cd $(API_DIR) && EVAL_REPORT=$(EVAL_RESULTS)/retrieval-$(EVAL_STAMP).json \
+		uv run --env-file $(ENV_FILE) pytest -m "integration and model" tests/integration/test_eval_retrieval.py
+
+# Paid: answers (RAG + agent) and the RAGAS judge, hard cap EVAL_BUDGET_USD (default $0.50).
+# Options: EVAL_SUBSET=core|all, EVAL_LIMIT=n, EVAL_MODES=rag,agent, EVAL_JUDGE_MODES=rag,
+# EVAL_REUSE=<previous report> (judge again without generating; cached scores are free).
+eval-answers: check-env ## PAID answer evaluation with RAGAS (needs `uv sync --group eval`); report in eval/results/
+	cd $(API_DIR) && uv sync --locked --group eval --quiet
+	cd $(API_DIR) && EVAL_ANSWERS_CONFIRM=1 EVAL_REPORT=$(EVAL_RESULTS)/answers-$(EVAL_STAMP).json \
+		uv run --group eval --env-file $(ENV_FILE) pytest -m eval tests/integration/test_eval_answers.py

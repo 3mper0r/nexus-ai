@@ -1,4 +1,4 @@
-# Architecture overview (as of M3)
+# Architecture overview (as of M4)
 
 This document describes what is **implemented**. Planned components are listed
 separately and explicitly marked as such.
@@ -29,7 +29,10 @@ The browser never calls the API directly: pages are Server Components, uploads g
 a Server Action and streamed answers through a Route Handler proxy, so API access happens
 Next.js-server → API. The API in turn calls the Anthropic Messages API (via LangChain's
 `ChatAnthropic`) for grounded answers; that is the only external service, and only when
-`ANTHROPIC_API_KEY` is set. CORS is nevertheless
+`ANTHROPIC_API_KEY` is set. Since M4 there are two optional, local side paths: an
+**MCP server over stdio** (`nexus-mcp`, started by an MCP client such as Claude Desktop,
+Claude Code or the API itself) and **Langfuse tracing** to a self-hosted instance on
+`127.0.0.1:3100` (off by default). CORS is nevertheless
 configured explicitly for the browser-direct calls (e.g. SSE streaming) planned
 in later milestones.
 
@@ -66,6 +69,18 @@ src/nexus_api/
 │   ├── repository.py    admission, per-call reservations, steps, run outcome
 │   └── service.py       AgentService: admission, the run (own task), persistence, outcomes
 ├── extraction.py        structured key-fact extraction (output_config.format), ADR 0025
+├── observability.py     M4: Tracing facade over Langfuse (off by default, metadata only), ADR 0028
+├── mcp/                 M4, ADRs 0026-0027 (no HTTP)
+│   ├── server.py        FastMCP server: 3 read-only tools + 2 resources over the agent's executor
+│   ├── __main__.py      `nexus-mcp`: stdio entry point (logs to stderr)
+│   └── client.py        McpToolExecutor: stdio child, allowlist + pinned schema hashes
+├── evaluation/          M4, ADRs 0029-0030 (offline tooling; never imported by the API)
+│   ├── dataset.py       eval/dataset loader, validation, SHA-256 manifest
+│   ├── pdf.py           deterministic PDF writer (also used by the tests)
+│   ├── metrics.py       hit@k, recall@k, MRR, nDCG@10, page accuracy (phrase-level gold)
+│   ├── retrieval.py     ingest through the API, search, retrieval report
+│   ├── answers.py       RAG/agent answers through the API, deterministic checks, EvalBudget
+│   └── judge.py         RAGAS judge (eval group only): guarded HTTP, ledger kind eval, cache
 ├── rag/                 (no HTTP)
 │   ├── context.py       budgeted, per-document context assembly
 │   ├── citations.py     citation validation and numbering, markers
@@ -237,6 +252,41 @@ POST /api/v1/documents/{id}/extract {focus?}
 
 Details: ADRs [0022](../decisions/0022-agent-orchestration-with-langgraph.md)–[0025](../decisions/0025-structured-extraction.md).
 
+## MCP, tracing and evaluation (M4)
+
+```text
+ Claude Desktop / Claude Code            NEXUS API (AGENT_TOOL_BACKEND=mcp, optional)
+        │ spawns                                  │ spawns (keep_alive=False, env allowlist)
+        ▼                                         ▼
+ ┌──────────────────────────── nexus-mcp (stdio: JSON-RPC on stdin/stdout, logs on stderr) ─┐
+ │ FastMCP server · strict input validation · internal errors masked                         │
+ │ tools (readOnlyHint): search_documents · list_documents · read_pages                      │
+ │ resources: nexus://documents · nexus://documents/{id}/pages/{page}                        │
+ │   └─ parse_input (agent's Pydantic models) → DatabaseToolExecutor (SELECTs + local e5)    │
+ └───────────────────────────────────────────────────────────────────────────────────────────┘
+ McpToolExecutor (in the API): at connect, list tools → keep only allowlisted names whose
+   input-schema SHA-256 equals the pinned hash (else "unavailable") → call_tool with a
+   timeout → validate structured result (Pydantic) → trim to the run's text grant →
+   rebuild search_result blocks locally → same citations, limits, trace as direct mode
+
+ Tracing (TRACING_ENABLED=true + keys; else a no-op object):
+   chat.answer ─┬─ retrieval            agent.answer ─┬─ claude (per model call)
+                └─ claude (generation)                └─ tool.<name> (per tool call)
+   document.extract ── claude
+   metadata only (counts, ids, status, usage, cost); text only with TRACE_CONTENT=true;
+   own TracerProvider; export in the background; every SDK call guarded; shutdown ≤ 3 s
+
+ Evaluation (offline tooling, eval/ + nexus_api/evaluation/):
+   make eval-retrieval  real e5 + test DB, no API: hit@k, recall@k, MRR, nDCG@10, page acc.
+                        thresholds enforced in model.yml
+   make eval-answers    PAID: RAG + agent answers through the real API → deterministic
+                        checks → RAGAS judge (Sonnet 5.5) behind httpx hooks: host allowlist,
+                        worst-case cap check, ledger kind eval; one $0.50 cap for everything
+```
+
+Details: ADRs [0026](../decisions/0026-mcp-server-over-stdio.md)–[0030](../decisions/0030-evaluation-cost-control-and-ci.md);
+methodology and limitations in [eval/README.md](../../eval/README.md).
+
 ## Frontend (`apps/web`)
 
 ```text
@@ -295,6 +345,10 @@ src/
   is untouched.
 * Health check `pg_isready`; `make db-up` uses `docker compose up --wait`.
 * The `vector` extension is created **only** by Alembic migration `0001`.
+* **Optional (M4):** `infra/langfuse/compose.yaml`, Compose project `nexus-langfuse`
+  (Langfuse web + worker, ClickHouse, MinIO, Redis, Postgres; about 2.9 GiB RAM idle).
+  Only the UI is published, on `127.0.0.1:3100`. Secrets and project keys are generated
+  once into the git-ignored `infra/langfuse/.env` (`make observability-init`).
 
 ## CI (`.github/workflows/ci.yml`)
 
@@ -311,12 +365,16 @@ Two parallel jobs on `ubuntu-24.04`:
 
 `.github/workflows/model.yml` (separate): downloads the pinned model (cached by revision)
 and runs `pytest -m model` (real-model tests and end-to-end ingestion/search) on manual
-dispatch, weekly, and on pushes that touch `embeddings/`, `documents/` or `uv.lock`.
+dispatch, weekly, and on pushes that touch `embeddings/`, `documents/`, `evaluation/`,
+`mcp/`, `eval/dataset/` or `uv.lock`. Since M4 this includes the retrieval evaluation with
+thresholds and the real stdio MCP tests. The `eval` dependency group (RAGAS) is never
+installed in CI; the paid answer evaluation is local and opt-in only.
 
 Live Anthropic API tests (`-m llm`) are opt-in, local only; routine CI uses fakes and
 offline wire-format contract tests.
 
 ## Planned (not implemented)
 
-MCP/FastMCP tool server, Langfuse tracing and RAGAS evaluation (M4); authentication, a
-durable job queue and containerised API/web (M5).
+Authentication, a durable job queue and containerised API/web (M5); deployment with
+shared concurrency limits across processes (M6). MCP over HTTP is deferred until
+authentication exists (ADR 0026).

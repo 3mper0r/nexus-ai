@@ -1,0 +1,35 @@
+{
+ "note": "App-level: real API request (scripted generator, no Anthropic call) -> nexus_api.observability -> local Langfuse; read back via the public API. 2026-11-29.",
+ "shutdown_seconds": 0.151,
+ "observations": [
+  "chat.answer",
+  "claude",
+  "retrieval"
+ ],
+ "inputs_outputs_null": true,
+ "question_text_present": false,
+ "page_text_present": false,
+ "secret_present": false,
+ "root_metadata_keys": [
+  "answer_chars",
+  "citations",
+  "conversation_id",
+  "cost_usd",
+  "document_filter",
+  "grounded",
+  "history_turns",
+  "message_id",
+  "mode",
+  "question_chars",
+  "request_id",
+  "status",
+  "total_ms"
+ ],
+ "claude_usage": {
+  "input": 1000,
+  "cache_creation_input_tokens": 0,
+  "cache_read_input_tokens": 700,
+  "output": 120,
+  "total": 1820
+ }
+}

@@ -1,0 +1,21 @@
+{
+ "client": "official mcp Python SDK (not FastMCP)",
+ "command": "uv run --directory <repo>/apps/api --env-file <repo>/.env nexus-mcp",
+ "server": "nexus-ai",
+ "tools": {
+  "search_documents": true,
+  "list_documents": true,
+  "read_pages": true
+ },
+ "resources": [
+  "nexus://documents"
+ ],
+ "resource_templates": [
+  "nexus://documents/{document_id}/pages/{page}"
+ ],
+ "list_documents_ok": true,
+ "documents_in_dev_library": 8,
+ "search_ok": true,
+ "search_passages_have_pages": true,
+ "invalid_input_rejected": true
+}

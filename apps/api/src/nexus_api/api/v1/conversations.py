@@ -21,6 +21,8 @@ from nexus_api.api.deps import (
     ChatServiceDep,
     DbSessionDep,
     ExtractionServiceDep,
+    SettingsDep,
+    TracingDep,
 )
 from nexus_api.core.errors import ErrorResponse
 from nexus_api.db.models import AgentRun, AgentStep, Conversation, Message
@@ -125,6 +127,8 @@ class LlmStatus(BaseModel):
     max_concurrent_generations: int
     agent: dict[str, Any]
     extraction: dict[str, Any]
+    tracing: dict[str, Any]
+    evaluation: dict[str, Any]
 
 
 _ERRORS: dict[int | str, dict[str, object]] = {
@@ -293,7 +297,11 @@ def answer_response[P](chat: _AnswerService[P], prepared: P) -> EventSourceRespo
 
 @router.get("/llm/status", summary="Answer model configuration, budget and usage today")
 async def llm_status(
-    chat: ChatServiceDep, agent: AgentServiceDep, extraction: ExtractionServiceDep
+    chat: ChatServiceDep,
+    agent: AgentServiceDep,
+    extraction: ExtractionServiceDep,
+    tracing: TracingDep,
+    settings: SettingsDep,
 ) -> LlmStatus:
     status = await chat.status()
     status["agent"] = {
@@ -302,10 +310,14 @@ async def llm_status(
         "limits": agent.limits.as_json(),
         "active_runs": agent.slots.active,
         "max_concurrent_runs": agent.slots.limit,
+        "tool_backend": agent.tool_backend,
     }
     # Disclosed before anything is sent: how much of a document extraction may send.
     status["extraction"] = {
         "configured": extraction.configured,
         "char_budget": extraction.char_budget,
     }
+    status["tracing"] = tracing.status()
+    # Evaluation runs offline (`make eval-*`), never in the API; shown for transparency.
+    status["evaluation"] = {"budget_usd": settings.eval_budget_usd}
     return LlmStatus.model_validate(status)

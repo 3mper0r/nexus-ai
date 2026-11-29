@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -39,7 +39,8 @@ from nexus_api.llm.generator import (
     GenerationRequest,
     TextDelta,
 )
-from nexus_api.llm.pricing import PRICES, cost_usd, reservation_usd
+from nexus_api.llm.pricing import PRICES, TokenUsage, cost_usd, reservation_usd
+from nexus_api.observability import DISABLED, NOOP, Observation, Tracing
 from nexus_api.rag import repository
 from nexus_api.rag.citations import CitationResolver, CitationStream
 from nexus_api.rag.context import ContextDocument, assemble_context, context_chars
@@ -86,6 +87,8 @@ class PreparedAnswer:
     model: str
     started: bool = False  # stream() has begun and owns cleanup from then on
     released: bool = False  # the generation slot has been given back
+    trace: Observation = field(default=NOOP)  # root observation of this answer
+    generation: Observation = field(default=NOOP)  # the model call
 
 
 def _seconds_until_utc_midnight() -> int:
@@ -103,8 +106,10 @@ class ChatService:
         generator: AnswerGenerator | None,
         *,
         recovery_retry_seconds: float = 2.0,
+        tracing: Tracing = DISABLED,
     ) -> None:
         self._sessionmaker = sessionmaker
+        self._tracing = tracing
         self._embedder_provider = embedder_provider
         self._settings = settings
         self._generator = generator
@@ -168,17 +173,30 @@ class ChatService:
                 "Too many answers are being generated. Try again shortly.",
                 headers={"Retry-After": "5"},
             )
+        trace = self._tracing.start(
+            "chat.answer",
+            kind="chain",
+            mode="rag",
+            conversation_id=str(conversation_id),
+            question_chars=len(question),
+            document_filter=len(document_ids) if document_ids else 0,
+        )
+        trace.content(input=question)
         try:
-            return await self._prepare(conversation_id, question, document_ids)
-        except BaseException:
+            prepared = await self._prepare(conversation_id, question, document_ids, trace)
+        except BaseException as exc:
             self.slots.release()
+            trace.end_for(exc)
             raise
+        prepared.trace = trace
+        return prepared
 
     async def _prepare(
         self,
         conversation_id: uuid.UUID,
         question: str,
         document_ids: Sequence[uuid.UUID] | None,
+        trace: Observation = NOOP,
     ) -> PreparedAnswer:
         settings = self._settings
         embedder = self._embedder_provider.get()  # 503 while the model loads
@@ -194,17 +212,29 @@ class ChatService:
         # D5: no query rewriting; a follow-up is retrieved together with the
         # previous question so that "and in Germany?" keeps its subject.
         retrieval_query = question if not history else f"{history[-1].question}\n{question}"
-        query_vector = await asyncio.to_thread(embedder.embed_query, retrieval_query)
-        async with self._sessionmaker() as session:
-            hits = await search_chunks(
-                session,
-                query_vector,
-                top_k=settings.rag_top_k,
-                ef_search=settings.search_ef_search,
-                embedding_model=embedder.model_id,
-                document_ids=document_ids,
+        trace.update(history_turns=len(history))
+        with trace.child(
+            "retrieval", kind="retriever", top_k=settings.rag_top_k, model=embedder.model_id
+        ) as retrieval:
+            query_vector = await asyncio.to_thread(embedder.embed_query, retrieval_query)
+            async with self._sessionmaker() as session:
+                hits = await search_chunks(
+                    session,
+                    query_vector,
+                    top_k=settings.rag_top_k,
+                    ef_search=settings.search_ef_search,
+                    embedding_model=embedder.model_id,
+                    document_ids=document_ids,
+                )
+            documents = assemble_context(hits, char_budget=settings.rag_context_char_budget)
+            retrieval.update(
+                hits=len(hits),
+                documents=len(documents),
+                passages=sum(len(d.passages) for d in documents),
+                pages=sorted({p.page for d in documents for p in d.passages if p.page}),
+                top_score=round(max((h.score for h in hits), default=0.0), 4),
+                context_chars=context_chars(documents),
             )
-        documents = assemble_context(hits, char_budget=settings.rag_context_char_budget)
 
         if not documents:
             try:
@@ -304,10 +334,11 @@ class ChatService:
             if prepared.request is not None:
                 logger.info("answer_abandoned", message_id=str(prepared.message_id))
                 await self._finalize(
-                    prepared.message_id,
+                    prepared,
                     repository.GenerationOutcome.cancelled_before_start(prepared.model),
                 )
         finally:
+            prepared.trace.end("abandoned")
             self._release(prepared)
 
     async def stream(self, prepared: PreparedAnswer) -> AsyncGenerator[SseEvent, None]:
@@ -333,6 +364,7 @@ class ChatService:
                 },
             )
             if prepared.request is None:
+                prepared.trace.end("no_context")
                 yield _event("delta", {"text": NO_CONTEXT_ANSWER})
                 yield _event(
                     "done",
@@ -350,6 +382,7 @@ class ChatService:
                 async for event in events:
                     yield event
         finally:
+            prepared.trace.end("closed")  # no-op once the outcome ended it
             self._release(prepared)
 
     async def _generate(
@@ -393,6 +426,12 @@ class ChatService:
                 total_ms=int((time.perf_counter() - started) * 1000),
             )
 
+        prepared.generation = prepared.trace.generation(
+            "claude",
+            model=prepared.model,
+            sources=len(request.sources),
+            max_output_tokens=request.max_output_tokens,
+        )
         try:
             upstream = cast(
                 "AsyncGenerator[GenerationEvent, None]", self._generator.stream(request)
@@ -417,7 +456,7 @@ class ChatService:
                 "refusal": MessageStatus.REFUSED,
             }.get((completed.stop_reason or "") if completed else "", MessageStatus.COMPLETE)
             result = outcome(status)
-            await self._finalize(prepared.message_id, result)
+            await self._finalize(prepared, result)
             log.info(
                 "answer_completed",
                 status=status,
@@ -433,12 +472,12 @@ class ChatService:
             # re-delivered at every await, so code after the shielded write never runs
             # (the write itself completes in its own task).
             log.info("answer_cancelled", chars=len(answer.text))
-            await self._finalize(prepared.message_id, outcome(MessageStatus.CANCELLED))
+            await self._finalize(prepared, outcome(MessageStatus.CANCELLED))
             raise
         except GenerationError as exc:
             log.warning("answer_failed", code=exc.code, detail=exc.detail)
             await self._finalize(
-                prepared.message_id,
+                prepared,
                 outcome(MessageStatus.FAILED, error_code=exc.code, billed=exc.billed),
             )
             yield _error_event(
@@ -446,16 +485,14 @@ class ChatService:
             )
         except TimeoutError:
             log.warning("answer_timeout")
-            await self._finalize(
-                prepared.message_id, outcome(MessageStatus.FAILED, error_code="llm_timeout")
-            )
+            await self._finalize(prepared, outcome(MessageStatus.FAILED, error_code="llm_timeout"))
             yield _error_event(
                 prepared.message_id, "llm_timeout", "The answer took too long.", True, None
             )
         except Exception:
             log.exception("answer_crashed")
             await self._finalize(
-                prepared.message_id, outcome(MessageStatus.FAILED, error_code="internal_error")
+                prepared, outcome(MessageStatus.FAILED, error_code="internal_error")
             )
             yield _error_event(
                 prepared.message_id,
@@ -465,15 +502,18 @@ class ChatService:
                 None,
             )
 
-    async def _finalize(self, message_id: uuid.UUID, result: repository.GenerationOutcome) -> None:
+    async def _finalize(
+        self, prepared: PreparedAnswer, result: repository.GenerationOutcome
+    ) -> None:
         """Persist even while being cancelled; a failure leaves the row ``streaming``,
         which the next startup marks interrupted."""
+        _trace_outcome(prepared, result)
         try:
             await asyncio.shield(
-                repository.finalize_generation(self._sessionmaker, message_id, result)
+                repository.finalize_generation(self._sessionmaker, prepared.message_id, result)
             )
         except Exception:
-            logger.exception("answer_finalize_failed", message_id=str(message_id))
+            logger.exception("answer_finalize_failed", message_id=str(prepared.message_id))
 
     # --- status -----------------------------------------------------------------------
 
@@ -500,6 +540,37 @@ class ChatService:
             "active_generations": self.slots.active,
             "max_concurrent_generations": self.slots.limit,
         }
+
+
+def _trace_outcome(prepared: PreparedAnswer, result: repository.GenerationOutcome) -> None:
+    """End the model call and the root with the outcome that is persisted (metadata;
+    the answer text only with ``TRACE_CONTENT``)."""
+    generation = prepared.generation
+    if result.output_tokens is not None:
+        generation.usage(
+            TokenUsage(
+                input_uncached=result.input_tokens or 0,
+                cache_creation=result.cache_creation_tokens or 0,
+                cache_read=result.cache_read_tokens or 0,
+                output=result.output_tokens,
+            ),
+            result.cost_usd,
+        )
+    generation.update(
+        stop_reason=result.stop_reason, stop_category=result.stop_category, ttft_ms=result.ttft_ms
+    )
+    generation.content(output=result.content)
+    generation.end(str(result.status), error=result.error_code)
+    prepared.trace.update(
+        message_id=str(prepared.message_id),
+        grounded=result.grounded,
+        citations=len(result.citations),
+        cost_usd=result.cost_usd,
+        total_ms=result.total_ms,
+        answer_chars=len(result.content),
+    )
+    prepared.trace.content(output=result.content)
+    prepared.trace.end(str(result.status), error=result.error_code)
 
 
 def _event(name: str, data: dict[str, Any]) -> SseEvent:

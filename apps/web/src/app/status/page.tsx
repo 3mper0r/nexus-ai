@@ -3,8 +3,14 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 
 import { StatusBadge } from "@/components/status-badge";
+import { getLlmStatus } from "@/lib/api/conversations";
 import { getLiveness, getReadiness } from "@/lib/api/health";
-import type { ApiResult, DependencyCheck, ReadinessResponse } from "@/lib/api/types";
+import type {
+  ApiResult,
+  DependencyCheck,
+  LlmStatus,
+  ReadinessResponse,
+} from "@/lib/api/types";
 
 export const metadata: Metadata = { title: "System status" };
 
@@ -29,9 +35,10 @@ async function HealthPanel() {
   // Opt out of prerendering: this must reflect the backend *now*, never build time.
   await connection();
   const requestId = `web-${crypto.randomUUID()}`;
-  const [liveness, readiness] = await Promise.all([
+  const [liveness, readiness, llm] = await Promise.all([
     getLiveness(requestId),
     getReadiness(requestId),
+    getLlmStatus(),
   ]);
   const checkedAt = new Date().toISOString();
 
@@ -66,6 +73,9 @@ async function HealthPanel() {
         />
         <DatabaseCard readiness={readiness} />
         <EmbeddingModelCard readiness={readiness} />
+        <ToolBackendCard llm={llm} />
+        <TracingCard llm={llm} />
+        <EvaluationCard llm={llm} />
       </div>
 
       <p className="break-all font-mono text-xs text-muted">
@@ -130,6 +140,89 @@ function EmbeddingModelCard({ readiness }: { readiness: ApiResult<ReadinessRespo
           "Hint",
           model?.error === "unavailable" ? "run make models, then restart the API" : "none",
         ],
+      ]}
+    />
+  );
+}
+
+function ToolBackendCard({ llm }: { llm: ApiResult<LlmStatus> }) {
+  const description = "Where agent tools run: in-process, or through our MCP server over stdio.";
+  const backend = llm.ok ? llm.data.agent.tool_backend : undefined;
+  if (!backend) {
+    return (
+      <ProbeCard
+        title="Agent tools"
+        description={description}
+        badge={{ tone: "neutral", label: "unknown" }}
+        rows={[["Reason", llm.ok ? "not reported by this API" : llm.error.message]]}
+      />
+    );
+  }
+  return (
+    <ProbeCard
+      title="Agent tools"
+      description={description}
+      badge={
+        backend.available
+          ? { tone: "success", label: backend.kind }
+          : { tone: "warning", label: `${backend.kind} unavailable` }
+      }
+      rows={[
+        ["Backend", backend.kind === "mcp" ? "MCP (stdio, allowlisted)" : "direct"],
+        ["Problem", backend.problem ?? "none"],
+        ["Setting", "AGENT_TOOL_BACKEND"],
+      ]}
+    />
+  );
+}
+
+function TracingCard({ llm }: { llm: ApiResult<LlmStatus> }) {
+  const description = "Langfuse traces of requests, model calls and tool calls.";
+  const tracing = llm.ok ? llm.data.tracing : undefined;
+  if (!tracing) {
+    return (
+      <ProbeCard
+        title="Tracing"
+        description={description}
+        badge={{ tone: "neutral", label: "unknown" }}
+        rows={[["Reason", llm.ok ? "not reported by this API" : llm.error.message]]}
+      />
+    );
+  }
+  const badge: ProbeCardProps["badge"] = tracing.enabled
+    ? { tone: "success", label: "on" }
+    : tracing.requested
+      ? { tone: "warning", label: "misconfigured" }
+      : { tone: "neutral", label: "off" };
+  return (
+    <ProbeCard
+      title="Tracing"
+      description={description}
+      badge={badge}
+      rows={[
+        ["Target", tracing.target ?? "none"],
+        ["Content", tracing.content ? "question and answer text included" : "metadata only"],
+        [
+          "Sample rate",
+          tracing.sample_rate != null ? `${Math.round(tracing.sample_rate * 100)} %` : "n/a",
+        ],
+        ["Problem", tracing.problem ?? "none"],
+      ]}
+    />
+  );
+}
+
+function EvaluationCard({ llm }: { llm: ApiResult<LlmStatus> }) {
+  const budget = llm.ok ? llm.data.evaluation?.budget_usd : undefined;
+  return (
+    <ProbeCard
+      title="Evaluation"
+      description="Offline retrieval metrics and opt-in, capped answer evaluation."
+      badge={{ tone: "neutral", label: "offline" }}
+      rows={[
+        ["Retrieval", "make eval-retrieval (no API cost)"],
+        ["Answers", "make eval-answers (paid)"],
+        ["Cap per run", budget != null ? `$${budget.toFixed(2)}` : "n/a"],
       ]}
     />
   );

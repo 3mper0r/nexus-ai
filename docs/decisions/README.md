@@ -30,3 +30,8 @@ Status values: Proposed · Accepted · Superseded.
 | [0023](0023-agent-tools-limits-and-security.md) | Agent tools, execution limits and security | Accepted |
 | [0024](0024-agent-run-persistence-and-accounting.md) | Agent run persistence and per-call accounting | Accepted |
 | [0025](0025-structured-extraction.md) | Structured extraction with validated page provenance | Accepted |
+| [0026](0026-mcp-server-over-stdio.md) | An MCP server over stdio, as a thin adapter over the agent's tools | Accepted |
+| [0027](0027-mcp-client-allowlist-and-parity.md) | The agent's optional MCP backend: allowlist, pinned schemas, parity | Accepted |
+| [0028](0028-tracing-with-langfuse.md) | Tracing with self-hosted Langfuse: off by default, metadata only, never fatal | Accepted |
+| [0029](0029-evaluation-dataset-and-metrics.md) | Evaluation dataset and deterministic metrics | Accepted |
+| [0030](0030-evaluation-cost-control-and-ci.md) | Answer evaluation with RAGAS: one hard cap, a guarded judge, outside CI | Accepted |

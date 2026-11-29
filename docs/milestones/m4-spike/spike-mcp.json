@@ -1,0 +1,158 @@
+{
+ "tools": {
+  "search_documents": {
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "query": {
+      "type": "string"
+     },
+     "document_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "top_k": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     }
+    },
+    "required": [
+     "query"
+    ]
+   },
+   "annotations": {
+    "title": null,
+    "read_only_hint": true,
+    "destructive_hint": null,
+    "idempotent_hint": null,
+    "open_world_hint": null
+   },
+   "output_schema": {
+    "additionalProperties": true,
+    "type": "object"
+   }
+  },
+  "slow_tool": {
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "seconds": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "seconds"
+    ]
+   },
+   "annotations": null,
+   "output_schema": {
+    "properties": {
+     "result": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "type": "object",
+    "x-fastmcp-wrap-result": true
+   }
+  },
+  "broken_tool": {
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+   },
+   "annotations": null,
+   "output_schema": {
+    "properties": {
+     "result": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "type": "object",
+    "x-fastmcp-wrap-result": true
+   }
+  }
+ },
+ "schema_hash_stable": [
+  "de6b732adfe7",
+  "de2ef8707731",
+  "fdca8d9bd184"
+ ],
+ "call": {
+  "structured": {
+   "documents": [
+    {
+     "document_id": "d1",
+     "filename": "handbook.pdf",
+     "source": "nexus://documents/d1",
+     "passages": [
+      {
+       "chunk_id": "c1",
+       "page": 2,
+       "text": "28 days (leave)"
+      }
+     ]
+    }
+   ]
+  },
+  "data_type": "dict",
+  "content_types": [
+   "text"
+  ],
+  "is_error": false
+ },
+ "invalid_args": {
+  "is_error": true,
+  "text": [
+   "2 validation errors for call[search_documents]\nquery\n  Input should be a valid string [type=string_type, input_value=5, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/string_type\nextra\n  Unexpected keyword argument [type=unexpected_keyword_argument, input_value=1, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/unexpected_keyword_argument"
+  ]
+ },
+ "broken": {
+  "is_error": true,
+  "text": [
+   "Error calling tool 'broken_tool'"
+  ]
+ },
+ "resources": [
+  "nexus://documents"
+ ],
+ "templates": [
+  "nexus://documents/{document_id}/pages/{page}"
+ ],
+ "resource_read": [
+  "page 3 of d1"
+ ],
+ "cancel_inmemory": {
+  "log": [
+   "server handler cancelled",
+   "server handler finally"
+  ],
+  "seconds": 0.502
+ },
+ "still_usable_after_cancel": true
+}

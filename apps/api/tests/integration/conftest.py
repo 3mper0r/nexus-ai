@@ -10,12 +10,19 @@ the end. Development data in ``<POSTGRES_DB>`` is never touched.
 
 Safeguards around the destructive DROP/CREATE DATABASE statements are enforced
 by ``resolve_test_database_name`` (see tests/unit/test_integration_safety.py).
+
+One session at a time: the session holds an exclusive lock file for its test database
+and fails fast if another session (``make test-integration`` next to a running
+``make eval-answers``, say) holds it. Before M4 the second session's ``DROP DATABASE
+... WITH (FORCE)`` silently killed the first one's connections (audit finding).
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import re
+import tempfile
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -90,6 +97,11 @@ def base_settings() -> Settings:
         )
 
 
+def session_lock_path(settings: Settings, test_db: str) -> Path:
+    host = re.sub(r"[^A-Za-z0-9_.-]", "_", settings.postgres_host)
+    return Path(tempfile.gettempdir()) / f"nexus-{host}-{settings.postgres_port}-{test_db}.lock"
+
+
 @pytest.fixture(scope="session")
 def test_settings(base_settings: Settings) -> Iterator[Settings]:
     try:
@@ -97,6 +109,24 @@ def test_settings(base_settings: Settings) -> Iterator[Settings]:
     except UnsafeTestDatabaseError as exc:
         pytest.fail(str(exc), pytrace=False)
 
+    lock_path = session_lock_path(base_settings, test_db)
+    lock = lock_path.open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        pytest.fail(
+            f"Another test session is using the database {test_db!r} ({lock_path}). "
+            "Wait for it to finish: starting now would drop its database.",
+            pytrace=False,
+        )
+    try:
+        yield from _test_database(base_settings, test_db)
+    finally:
+        lock.close()  # releases the lock
+
+
+def _test_database(base_settings: Settings, test_db: str) -> Iterator[Settings]:
     try:
         asyncio.run(
             _admin_execute(

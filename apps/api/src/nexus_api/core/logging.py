@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from typing import TextIO
 
 import structlog
 from structlog.typing import EventDict, Processor, WrappedLogger
@@ -24,7 +25,9 @@ def _drop_color_message(_logger: WrappedLogger, _method: str, event_dict: EventD
     return event_dict
 
 
-def configure_logging(level: LogLevel, fmt: LogFormat) -> None:
+def configure_logging(level: LogLevel, fmt: LogFormat, *, stream: TextIO | None = None) -> None:
+    """``stream`` defaults to stdout; the stdio MCP server passes stderr, because its
+    stdout carries the protocol."""
     shared_processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
@@ -63,7 +66,7 @@ def configure_logging(level: LogLevel, fmt: LogFormat) -> None:
         foreign_pre_chain=shared_processors,
         processors=final_processors,
     )
-    handler = logging.StreamHandler(sys.stdout)
+    handler = logging.StreamHandler(stream or sys.stdout)
     handler.set_name(_HANDLER_NAME)
     handler.setFormatter(formatter)
 

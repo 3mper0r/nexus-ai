@@ -17,6 +17,7 @@ from nexus_api.core.config import Settings
 from nexus_api.documents.ingestion import IngestionRunner
 from nexus_api.embeddings.provider import EmbedderProvider
 from nexus_api.extraction import ExtractionService
+from nexus_api.observability import DISABLED, Tracing
 from nexus_api.rag.service import ChatService
 
 
@@ -67,6 +68,11 @@ def get_extraction_service(request: Request) -> ExtractionService:
     return extraction
 
 
+def get_tracing(request: Request) -> Tracing:
+    tracing: Tracing = getattr(request.app.state, "tracing", DISABLED)
+    return tracing
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 EngineDep = Annotated[AsyncEngine, Depends(get_engine)]
 DbSessionDep = Annotated[AsyncSession, Depends(get_db_session)]
@@ -75,3 +81,4 @@ IngestionRunnerDep = Annotated[IngestionRunner, Depends(get_ingestion_runner)]
 ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]
 AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
 ExtractionServiceDep = Annotated[ExtractionService, Depends(get_extraction_service)]
+TracingDep = Annotated[Tracing, Depends(get_tracing)]

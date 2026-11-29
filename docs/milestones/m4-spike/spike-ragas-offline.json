@@ -1,0 +1,32 @@
+{
+ "None": {
+  "outcome": "InstructorRetryException: <failed_attempts>\n\n<generation number=\"1\">\n<exception>\n    1 validation error for NLIStatementOutput\nstatements.0\n  Input should be an object [type=model_type, input_value='Leave is 28 days.', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.14/v/model_type\n</exception",
+  "requests": 5,
+  "keys": [
+   "max_tokens",
+   "messages",
+   "model",
+   "system"
+  ],
+  "tool_choice": null,
+  "temperature": null,
+  "max_tokens": 1024,
+  "has_tools": false,
+  "system": "[{'type': 'text', 'text': '\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n       "
+ },
+ "Mode.ANTHROPIC_JSON": {
+  "outcome": "InstructorRetryException: <failed_attempts>\n\n<generation number=\"1\">\n<exception>\n    1 validation error for NLIStatementOutput\nstatements.0\n  Input should be an object [type=model_type, input_value='Leave is 28 days.', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.14/v/model_type\n</exception",
+  "requests": 5,
+  "keys": [
+   "max_tokens",
+   "messages",
+   "model",
+   "system"
+  ],
+  "tool_choice": null,
+  "temperature": null,
+  "max_tokens": 1024,
+  "has_tools": false,
+  "system": "[{'type': 'text', 'text': '\\n            As a genius expert, your task is to understand the content and provide\\n            the parsed objects in json that match the following json_schema:\\n\\n       "
+ }
+}

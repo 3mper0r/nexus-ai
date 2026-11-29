@@ -270,8 +270,26 @@ export type LlmStatus = {
     limits: AgentLimits;
     active_runs: number;
     max_concurrent_runs: number;
+    tool_backend?: ToolBackendStatus; // M4
   };
   extraction: { configured: boolean; char_budget: number };
+  tracing?: TracingStatus; // M4: optional, so an older API still parses
+  evaluation?: { budget_usd: number };
+};
+
+export type ToolBackendStatus = {
+  kind: "direct" | "mcp";
+  available: boolean;
+  problem: string | null;
+};
+
+export type TracingStatus = {
+  enabled: boolean;
+  requested: boolean;
+  content: boolean;
+  sample_rate: number | null;
+  target: string | null;
+  problem: string | null;
 };
 
 export type AgentLimits = {

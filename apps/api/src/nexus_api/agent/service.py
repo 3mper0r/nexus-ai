@@ -44,6 +44,7 @@ from nexus_api.core.config import Settings
 from nexus_api.db.models import AgentRunStatus, MessageStatus
 from nexus_api.llm.generator import GenerationError
 from nexus_api.llm.pricing import reservation_usd
+from nexus_api.observability import DISABLED, NOOP, Observation, Tracing
 from nexus_api.rag import repository
 from nexus_api.rag.errors import (
     AgentBusyError,
@@ -77,6 +78,7 @@ class PreparedRun:
     started: bool = False
     released: bool = False
     _slots: list[GenerationSlots] = field(default_factory=list)
+    trace: Observation = field(default=NOOP)  # root observation of this run
 
 
 def build_messages(question: str, history: list[tuple[str, str]]) -> list[BaseMessage]:
@@ -104,8 +106,10 @@ class AgentService:
         *,
         generation_slots: GenerationSlots,
         ready: Callable[[], bool],
+        tracing: Tracing = DISABLED,
     ) -> None:
         self._sessionmaker = sessionmaker
+        self._tracing = tracing
         self._settings = settings
         self._model = model
         self._executor = executor
@@ -121,6 +125,16 @@ class AgentService:
     @property
     def effort(self) -> str:
         return self._settings.agent_effort
+
+    @property
+    def tool_backend(self) -> dict[str, object]:
+        """Which tool backend runs the agent's tools, and whether it is usable."""
+        available = getattr(self._executor, "available", True)
+        return {
+            "kind": self._settings.agent_tool_backend,
+            "available": bool(available),
+            "problem": getattr(self._executor, "problem", None) if not available else None,
+        }
 
     # --- phase 1: admission ---------------------------------------------------------
 
@@ -142,13 +156,26 @@ class AgentService:
                 "Too many answers are being generated. Try again shortly.",
                 headers={"Retry-After": "5"},
             )
+        trace = self._tracing.start(
+            "agent.answer",
+            kind="agent",
+            mode="agent",
+            conversation_id=str(conversation_id),
+            question_chars=len(question),
+            tool_backend=self._settings.agent_tool_backend,
+            **{f"limit_{k}": v for k, v in self.limits.as_json().items()},
+        )
+        trace.content(input=question)
         try:
             prepared = await self._prepare(conversation_id, question)
-        except BaseException:
+        except BaseException as exc:
             self.slots.release()
             self._generation_slots.release()
+            trace.end_for(exc)
             raise
         prepared._slots = [self.slots, self._generation_slots]
+        prepared.trace = trace
+        trace.update(run_id=str(prepared.run_id), message_id=str(prepared.message_id))
         return prepared
 
     async def _prepare(self, conversation_id: uuid.UUID, question: str) -> PreparedRun:
@@ -223,6 +250,7 @@ class AgentService:
         except Exception:
             logger.exception("agent_abandon_failed", run_id=str(prepared.run_id))
         finally:
+            prepared.trace.end("abandoned")
             self._release(prepared)
 
     async def _abandon(self, prepared: PreparedRun) -> None:
@@ -260,6 +288,7 @@ class AgentService:
                 async for event in events:
                     yield event
         finally:
+            prepared.trace.end("closed")  # no-op once _finish ended it
             self._release(prepared)
 
     def _accounting(self, prepared: PreparedRun, runner_ref: list[AgentRunner]) -> Any:
@@ -303,6 +332,7 @@ class AgentService:
             accounting=self._accounting(prepared, runner_ref),
             limits=self.limits,
             first_usage_id=prepared.first_usage_id,
+            trace=prepared.trace,
         )
         runner_ref.append(runner)
         started = time.perf_counter()
@@ -453,6 +483,22 @@ class AgentService:
             ttft_ms=None,
             total_ms=int((time.perf_counter() - started) * 1000),
         )
+        trace = prepared.trace
+        trace.update(
+            run_status=str(run_status),
+            stop_reason=stop_reason or result.stop_reason,
+            model_stop_reason=result.model_stop_reason,
+            model_calls=result.model_calls,
+            tool_calls=result.tool_calls,
+            grounded=grounded,
+            citations=len(outcome.citations),
+            dropped_citations=runner.resolver.dropped,
+            cost_usd=result.cost_usd,
+            total_ms=outcome.total_ms,
+            answer_chars=len(outcome.content),
+        )
+        trace.content(output=outcome.content)
+        trace.end(str(status), error=error_code)
         try:
             # Shielded: a second cancellation must not abort the final writes. Under
             # anyio's cancel scope the code after this await may not run; the writes do.

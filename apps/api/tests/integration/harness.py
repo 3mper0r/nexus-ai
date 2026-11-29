@@ -53,6 +53,8 @@ def make_serve(migrated_settings: Settings) -> Serve:
         agent_model: Any = None,
         tool_executor: Any = None,
         extractor: Any = None,
+        tracing: Any = None,
+        embedder: Any = None,
         **overrides: Any,
     ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
         unknown = set(overrides) - set(Settings.model_fields)
@@ -60,11 +62,12 @@ def make_serve(migrated_settings: Settings) -> Serve:
         settings = migrated_settings.model_copy(update=overrides)
         app = create_app(
             settings,
-            embedder=HashEmbedder(),
+            embedder=embedder or HashEmbedder(),
             answer_generator=generator,
             agent_model=agent_model,
             tool_executor=tool_executor,
             extractor=extractor,
+            tracing=tracing,
         )
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, lifespan="on")

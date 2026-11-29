@@ -119,6 +119,24 @@ class Settings(BaseSettings):
     agent_tool_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
     agent_max_output_tokens: int = Field(default=2048, ge=256, le=64_000)
 
+    # Where the agent's tools run (M4, ADR 0027): in-process (default), or through our
+    # own MCP server over stdio (same validation and limits, proves interoperability).
+    agent_tool_backend: Literal["direct", "mcp"] = "direct"
+    mcp_max_result_chars: int = Field(default=12_000, ge=1_000, le=100_000)
+    mcp_call_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+
+    # --- Tracing (M4, ADR 0028): off by default, metadata only, never fatal.
+    tracing_enabled: bool = False
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = "http://127.0.0.1:3100"
+    tracing_sample_rate: float = Field(default=1.0, ge=0, le=1)
+    # Question, passage and answer text in traces: local development only.
+    trace_content: bool = False
+
+    # --- Evaluation (M4, ADR 0030): hard cap per evaluation run.
+    eval_budget_usd: float = Field(default=0.50, gt=0, le=10)
+
     # --- Structured extraction (M3, ADR 0025)
     extract_context_char_budget: int = Field(default=24_000, ge=1_000, le=200_000)
     extract_max_output_tokens: int = Field(default=2048, ge=256, le=16_000)
@@ -187,6 +205,17 @@ class Settings(BaseSettings):
     def llm_configured(self) -> bool:
         key = self.anthropic_api_key
         return key is not None and bool(key.get_secret_value().strip())
+
+    @property
+    def tracing_configured(self) -> bool:
+        """Tracing is on only when enabled *and* both Langfuse keys are present."""
+        secret = self.langfuse_secret_key
+        return (
+            self.tracing_enabled
+            and bool((self.langfuse_public_key or "").strip())
+            and secret is not None
+            and bool(secret.get_secret_value().strip())
+        )
 
     @property
     def database_url(self) -> URL:

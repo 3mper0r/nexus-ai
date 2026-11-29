@@ -1,0 +1,23 @@
+{
+  "manifest_version": 1,
+  "dataset_version": "2026-11-29.1",
+  "files": {
+    "documents.json": "913870ece51e370af23e5cb2cbc6b1cf063e58b02d4268294df70e05d14a9210",
+    "questions.jsonl": "b11f47700a216e6f97715dfcd7a94ac04cd7f9e0dabe6ce0492a4283f816aa49"
+  },
+  "pdfs": {
+    "albrechtsfeld-wartung": "990720fc037c9f2c1488db3c06802fa3810e683508e3105601be2247ddf5465e",
+    "corvane-q3": "670fb09ac2cb4d18809131397fea7f915c81d70236e35f4a4245e82b36d115ec",
+    "halvorsen-handbook": "6f3c9889f573c29b37b45f7f8ce049c42bbe00619dfea05bd62731b4e86e413d",
+    "lindenhang-datenschutz": "1df062e965a300c5ba7ff4113289e9cdddc019ce0950ba3d89655da6cf4dd9eb",
+    "lumora-x200": "49a784dac891ad74a148aa342abd51c6310a6cae751f6f3efabec85f35e3ab7a"
+  },
+  "questions": 40,
+  "by_category": {
+    "cross_lingual": 6,
+    "injection": 4,
+    "multi_hop": 6,
+    "single": 18,
+    "unanswerable": 6
+  }
+}

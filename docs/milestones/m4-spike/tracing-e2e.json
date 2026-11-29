@@ -1,0 +1,67 @@
+{
+ "shutdown_s": 0.025,
+ "status": 200,
+ "waited_s": 3,
+ "count": 3,
+ "observations": [
+  {
+   "name": "retrieval",
+   "type": "RETRIEVER",
+   "level": "DEFAULT",
+   "input": null,
+   "output": null,
+   "metadata": {
+    "status": "ok",
+    "pages": [
+     1,
+     2
+    ],
+    "hits": 3
+   },
+   "model": null,
+   "usageDetails": {},
+   "costDetails": {},
+   "parentObservationId": "ffea26e7a33300de"
+  },
+  {
+   "name": "claude",
+   "type": "GENERATION",
+   "level": "DEFAULT",
+   "input": null,
+   "output": null,
+   "metadata": {
+    "status": "complete"
+   },
+   "model": null,
+   "usageDetails": {
+    "input": 100,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 50,
+    "output": 20,
+    "total": 170
+   },
+   "costDetails": {
+    "total": 0.0012
+   },
+   "parentObservationId": "ffea26e7a33300de"
+  },
+  {
+   "name": "chat.answer",
+   "type": "CHAIN",
+   "level": "DEFAULT",
+   "input": null,
+   "output": null,
+   "metadata": {
+    "status": "complete",
+    "e2e": "2abb6c45",
+    "mode": "rag"
+   },
+   "model": null,
+   "usageDetails": {},
+   "costDetails": {},
+   "parentObservationId": null
+  }
+ ],
+ "secret_leaked": false,
+ "note": "nexus_api.observability -> local Langfuse v4 (Compose profile), content off; read back via /api/public/v2/observations (fields=core,basic,usage,metadata,io). 2026-11-29."
+}

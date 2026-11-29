@@ -1,0 +1,152 @@
+{
+ "calls": [
+  {
+   "status": 200,
+   "in": 787,
+   "out": 65,
+   "cost": 0.002224
+  },
+  {
+   "status": 200,
+   "in": 1635,
+   "out": 176,
+   "cost": 0.00503
+  },
+  {
+   "status": 200,
+   "in": 917,
+   "out": 47,
+   "cost": 0.002304
+  },
+  {
+   "status": 200,
+   "in": 1665,
+   "out": 85,
+   "cost": 0.00418
+  },
+  {
+   "status": 200,
+   "in": 1644,
+   "out": 91,
+   "cost": 0.004198
+  },
+  {
+   "status": 200,
+   "in": 2469,
+   "out": 102,
+   "cost": 0.005958
+  },
+  {
+   "status": 200,
+   "in": 803,
+   "out": 104,
+   "cost": 0.002646
+  },
+  {
+   "status": 200,
+   "in": 1659,
+   "out": 288,
+   "cost": 0.006198
+  },
+  {
+   "status": 200,
+   "in": 928,
+   "out": 60,
+   "cost": 0.002456
+  },
+  {
+   "status": 200,
+   "in": 1672,
+   "out": 107,
+   "cost": 0.004414
+  },
+  {
+   "status": 200,
+   "in": 2455,
+   "out": 178,
+   "cost": 0.00669
+  },
+  {
+   "status": 200,
+   "in": 767,
+   "out": 41,
+   "cost": 0.001944
+  },
+  {
+   "status": 200,
+   "in": 1607,
+   "out": 164,
+   "cost": 0.004854
+  },
+  {
+   "status": 200,
+   "in": 906,
+   "out": 38,
+   "cost": 0.002192
+  },
+  {
+   "status": 200,
+   "in": 1679,
+   "out": 97,
+   "cost": 0.004328
+  },
+  {
+   "status": 200,
+   "in": 2462,
+   "out": 186,
+   "cost": 0.006784
+  }
+ ],
+ "hosts": [
+  "b'api.anthropic.com'",
+  "t.explodinggradients.com"
+ ],
+ "scores": [
+  {
+   "sample": 0,
+   "faithfulness": 1.0,
+   "faithfulness_calls": 2,
+   "faithfulness_s": 3.75,
+   "answer_relevancy": 0.944,
+   "answer_relevancy_calls": 1,
+   "answer_relevancy_s": 1.15,
+   "context_precision": 1.0,
+   "context_precision_calls": 2,
+   "context_precision_s": 3.29,
+   "context_recall": 1.0,
+   "context_recall_calls": 1,
+   "context_recall_s": 2.17
+  },
+  {
+   "sample": 1,
+   "faithfulness": 1.0,
+   "faithfulness_calls": 2,
+   "faithfulness_s": 4.19,
+   "answer_relevancy": 0.965,
+   "answer_relevancy_calls": 1,
+   "answer_relevancy_s": 1.99,
+   "context_precision": 1.0,
+   "context_precision_calls": 1,
+   "context_precision_s": 1.62,
+   "context_recall": 1.0,
+   "context_recall_calls": 1,
+   "context_recall_s": 2.21
+  },
+  {
+   "sample": 2,
+   "faithfulness": 0.5,
+   "faithfulness_calls": 2,
+   "faithfulness_s": 3.28,
+   "answer_relevancy": 0.87,
+   "answer_relevancy_calls": 1,
+   "answer_relevancy_s": 1.14,
+   "context_precision": 1.0,
+   "context_precision_calls": 1,
+   "context_precision_s": 1.96,
+   "context_recall": 1.0,
+   "context_recall_calls": 1,
+   "context_recall_s": 2.19
+  }
+ ],
+ "spent_usd": 0.0664
+}

@@ -2,16 +2,23 @@
 
 An AI engineering platform built as a production-quality portfolio project.
 
-> **Status: Milestone 3 (Agent mode).** PDFs are ingested and embedded locally (M1). In
-> `/chat`, **RAG mode** answers from one retrieval pass and **Agent mode** researches with
-> three read-only tools (search, list documents, read pages) in a bounded LangGraph loop.
-> Both answer **only from retrieved passages**, streamed live, with every claim linked to
-> its document and page (M2). Documents offer a structured **Key facts** extraction. Every
-> model call is accounted for against a daily budget. No MCP or authentication yet.
+> **Status: Milestone 4 (MCP, tracing, evaluation).** PDFs are ingested and embedded
+> locally (M1). In `/chat`, **RAG mode** answers from one retrieval pass and **Agent mode**
+> researches with three read-only tools (search, list documents, read pages) in a bounded
+> LangGraph loop. Both answer **only from retrieved passages**, streamed live, with every
+> claim linked to its document and page (M2, M3). Documents offer a structured **Key
+> facts** extraction. Every model call is accounted for against a daily budget. New in
+> M4: the library as an **MCP server** for Claude Desktop and Claude Code (stdio,
+> read-only), optional **Langfuse tracing** (local, off by default, metadata only) and an
+> **evaluation suite** (free retrieval metrics in CI, capped paid answer evaluation with
+> RAGAS). No authentication yet.
 
 > **Privacy:** for answers and extraction, the question, the retrieved passages or
 > document text, and recent turns of the conversation are sent to Anthropic's API.
-> Embeddings and search stay local. Use non-sensitive documents.
+> Embeddings and search stay local. Use non-sensitive documents. The MCP server and
+> Langfuse run locally; traces carry no question, answer or document text unless you set
+> `TRACE_CONTENT=true`. An MCP client you connect (Claude Desktop, Claude Code) sends the
+> passages it reads to its own model provider.
 
 ## What exists today
 
@@ -24,6 +31,9 @@ An AI engineering platform built as a production-quality portfolio project.
 | Grounded answers | `/api/v1/conversations` + SSE answers: retrieval → `search_result` blocks → Claude (`claude-sonnet-5-5` via LangChain `ChatAnthropic`) → validated page citations; persistent conversations; reservation-based daily budget, concurrency limit, prompt caching, cancellation and crash recovery |
 | Agent mode | LangGraph `StateGraph` on `claude-sonnet-5-5` (effort `medium`); strict, Pydantic-validated read-only tools; hard limits per run (6 model calls, 10 tool calls, 120 s, $0.15) and 2 concurrent runs; per-call ledger accounting; persisted, inspectable trace (no reasoning stored); cancellation |
 | Structured extraction | `POST /api/v1/documents/{id}/extract`: key facts as Pydantic-validated JSON (`output_config.format`) with pages checked against the pages sent |
+| MCP | `nexus-mcp`: FastMCP 4 server over **stdio** with 3 read-only tools (`search_documents`, `list_documents`, `read_pages`) and 2 resources; same validation and executor as the agent. Optional agent backend `AGENT_TOOL_BACKEND=mcp` (tool allowlist, pinned schema hashes, env allowlist, no leaked child process) |
+| Observability | Langfuse tracing (self-hosted, optional Compose project): request → retrieval → each model call (tokens, cost) → each tool call. Off by default, metadata only, failures never reach requests, bounded shutdown |
+| Evaluation | Hash-pinned bilingual dataset (5 documents, 40 questions); retrieval metrics (hit@k, recall@k, MRR, nDCG, page accuracy) with thresholds in CI; paid answer evaluation (RAG vs agent) with deterministic checks and a RAGAS judge under one $0.50 cap |
 | Frontend | Next.js 16 App Router, strict TypeScript, Tailwind v4, `/documents`, `/search`, `/chat` (RAG/Agent switch, streaming Markdown answers, live research trace with tool progress and retrieved sources, citation chips and sources, Stop, budget panel), "Key facts" on `/documents`, `/status` |
 | Quality | Ruff, mypy (strict), pytest (unit · real-DB integration · real-model), ESLint, `tsc`, GitHub Actions (routine CI + separate model workflow) |
 
@@ -33,11 +43,13 @@ An AI engineering platform built as a production-quality portfolio project.
 nexus-ai/
 ├── apps/
 │   ├── api/                 # Python backend (uv project, src layout)
-│   │   ├── src/nexus_api/   # core/, db/, embeddings/, documents/, llm/, rag/, api/v1/
-│   │   ├── migrations/      # Alembic: 0001 pgvector, 0002 documents + chunks, 0003 conversations, 0004 usage ledger
+│   │   ├── src/nexus_api/   # core/, db/, embeddings/, documents/, llm/, rag/, agent/, mcp/, evaluation/, api/v1/
+│   │   ├── migrations/      # Alembic: 0001 pgvector … 0005 agent runs, 0006 ledger kind "eval"
 │   │   └── tests/           # unit/ · integration/ (PostgreSQL) · model/ · llm/ (live API) · e2e/
 │   └── web/                 # Next.js frontend (src/app, src/components, src/lib)
 ├── docs/                    # architecture/, decisions/ (ADRs), milestones/, learning/
+├── eval/                    # evaluation dataset (hash-pinned) and methodology; results/ is git-ignored
+├── infra/langfuse/          # optional self-hosted Langfuse (Compose project "nexus-langfuse")
 ├── .github/workflows/       # ci.yml (routine), model.yml (real embedding model)
 ├── compose.yaml             # PostgreSQL + pgvector (Compose project "nexus")
 ├── Makefile                 # developer command surface (`make help`)
@@ -119,6 +131,98 @@ curl -H 'Content-Type: application/json' -d '{"query":"Was ist ein topologischer
      http://127.0.0.1:8000/api/v1/search
 ```
 
+## Use NEXUS from Claude Desktop or Claude Code (MCP)
+
+`nexus-mcp` serves your document library over **stdio**: the client starts it as a
+child process; there is no network port. It needs PostgreSQL (`make db-up`), the
+migrated database and the embedding model (`make models`), not an API key. Each client
+starts its own server, which loads the model (~1 GB RAM, a few seconds).
+
+What the client gets (all read-only):
+
+| Name | Kind | What it returns |
+|---|---|---|
+| `search_documents` | tool | the most relevant passages (document, page, text) for a query, optionally within given documents |
+| `list_documents` | tool | ready documents with ids, filenames and page counts, optionally filtered by filename |
+| `read_pages` | tool | the text of a page range of one document |
+| `nexus://documents` | resource | the document list as JSON |
+| `nexus://documents/{document_id}/pages/{page}` | resource template | the text of one page |
+
+Replace `/ABS/PATH/nexus-ai` with the absolute path of this repository (both clients start
+the server from their own working directory).
+
+**Claude Code**, for your user only (`--scope project` writes a shareable `.mcp.json`):
+
+```bash
+claude mcp add nexus-ai -- uv run --directory /ABS/PATH/nexus-ai/apps/api \
+  --env-file /ABS/PATH/nexus-ai/.env nexus-mcp
+claude mcp list     # nexus-ai should show as connected
+```
+
+**Claude Desktop**: Settings → Developer → Edit Config, then add to
+`claude_desktop_config.json` and restart the app:
+
+```json
+{
+  "mcpServers": {
+    "nexus-ai": {
+      "command": "uv",
+      "args": [
+        "run", "--directory", "/ABS/PATH/nexus-ai/apps/api",
+        "--env-file", "/ABS/PATH/nexus-ai/.env",
+        "nexus-mcp"
+      ]
+    }
+  }
+}
+```
+
+If the client cannot find `uv`, use its absolute path (`which uv`). Then ask, for
+example, "Search my NEXUS documents for the leave policy and cite the pages". Logs go to
+the client's MCP log (stderr); stdout is the protocol. To check the server without a
+client: `cd apps/api && uv run --env-file ../../.env nexus-mcp` should start and wait
+silently for input (Ctrl-C to stop).
+
+Notes:
+* Document text returned to the client is untrusted content; NEXUS's server instructions
+  say so, but how a third-party client handles injected instructions is up to that
+  client.
+* The `.env` file also holds your Anthropic key; the server never reads it. To keep it
+  out of the server's environment entirely, point `--env-file` at a copy with only the
+  `POSTGRES_*` and `EMBEDDING_*` lines.
+* Inside NEXUS, `AGENT_TOOL_BACKEND=mcp` makes the agent use the same server as a child
+  process (default `direct`, in-process). `/status` shows which backend is active.
+
+## Tracing (optional, local Langfuse)
+
+```bash
+make observability-init   # once: generates infra/langfuse/.env (secrets, project keys)
+make observability-up     # Langfuse on http://127.0.0.1:3100 (about 2.9 GiB RAM)
+```
+
+Copy `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` from `infra/langfuse/.env` into
+`.env`, set `TRACING_ENABLED=true` and restart the API. Each chat, agent and extraction
+request becomes one trace: `retrieval`, every `claude` call (tokens incl. cache, cost)
+and every `tool.<name>` call with timings. By default only metadata is sent (counts, ids,
+statuses, pages, cost); `TRACE_CONTENT=true` adds question, answer and tool-argument
+text. If Langfuse is down or misconfigured, requests are unaffected and `/status` says
+why. `make observability-down` stops it (data kept).
+
+## Evaluation
+
+```bash
+make eval-retrieval   # free: real model + test DB, no API; report in eval/results/
+make eval-answers     # PAID, hard cap EVAL_BUDGET_USD ($0.50): RAG + agent answers + RAGAS judge
+```
+
+Dataset, metrics, the 2026-11-29 baselines and their limitations:
+[eval/README.md](eval/README.md). Baseline on the synthetic corpus: retrieval hit@5 1.0,
+MRR 0.93, nDCG@10 0.95; answers grounded with page-accurate citations in all 15
+answerable cases (10 RAG, 5 agent), all unanswerable questions declined, no injection
+followed. These
+numbers measure our pipeline on a small invented corpus, **not** expected quality on
+real documents.
+
 ## Configuration
 
 Backend and Docker Compose share one file: **`.env`** at the repository root
@@ -155,6 +259,13 @@ process environment variables; the Makefile injects `.env` with `uv run --env-fi
 | `AGENT_TIMEOUT_SECONDS` / `AGENT_RUN_BUDGET_USD` / `AGENT_MAX_CONCURRENT_RUNS` | `120` / `0.15` / `2` | Per-run time and cost caps; concurrent agent runs (429 beyond) |
 | `AGENT_MAX_TOOL_RESULT_CHARS` / `AGENT_TOOL_TIMEOUT_SECONDS` | `40000` / `10` | Retrieved text per run; timeout per tool call |
 | `EXTRACT_CONTEXT_CHAR_BUDGET` | `24000` | Document text sent for key-fact extraction |
+| `AGENT_TOOL_BACKEND` | `direct` | `direct` (in-process) or `mcp` (the agent's tools through the stdio MCP server) |
+| `MCP_MAX_RESULT_CHARS` / `MCP_CALL_TIMEOUT_SECONDS` | `12000` / `15` | Text per MCP tool result; timeout per MCP call |
+| `TRACING_ENABLED` | `false` | Langfuse tracing; also needs both keys |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | unset | **Secret key.** From `infra/langfuse/.env` |
+| `LANGFUSE_BASE_URL` / `TRACING_SAMPLE_RATE` | `http://127.0.0.1:3100` / `1.0` | Langfuse address; share of requests traced |
+| `TRACE_CONTENT` | `false` | Also send question, answer and tool-argument text to Langfuse |
+| `EVAL_BUDGET_USD` | `0.50` | Hard cap per `make eval-answers` run (answers, agent runs, judge, retries) |
 
 Frontend (optional `apps/web/.env.local`, see [`apps/web/.env.example`](apps/web/.env.example)):
 
@@ -182,21 +293,23 @@ Run `make help` for the full list.
 | `make test-llm` | Live Anthropic API tests, RAG + agent + extraction (needs `ANTHROPIC_API_KEY`; about $0.06) |
 | `make test` | Unit + integration (no model, no API) |
 | `make check` | Everything routine CI runs (requires `make db-up`) |
+| `make observability-init` / `-up` / `-down` / `-logs` | Optional local Langfuse |
+| `make eval-retrieval` / `make eval-answers` / `make eval-manifest` | Free retrieval metrics / **paid** answer evaluation ($0.50 cap) / re-pin the dataset |
 
 ## Testing strategy
 
-* **Unit** (`tests/unit`, 185 tests): hermetic. Real ASGI app in-process, database on a closed
+* **Unit** (`tests/unit`, 236 tests): hermetic. Real ASGI app in-process, database on a closed
   port, a deterministic feature-hashing embedder instead of the neural model, PDFs generated
   in-test (no binary fixtures). Covers chunking invariants, PDF validation/normalisation,
   filename sanitising, size limits (declared and streamed), error contracts, configuration.
-* **Integration** (`-m integration`, 92 tests): real PostgreSQL in a throwaway
+* **Integration** (`-m integration`, 101 tests): real PostgreSQL in a throwaway
   `<db>_test` database. Covers ingestion end to end, deduplication incl. concurrent
   duplicates, failure paths, graceful and crash interruption, the bounded queue, "no
   connection held while embedding", cascade delete, keyset pagination, HNSW usage, filtered
   and post-filtered search, schema constraints, and the audit regressions (text-expansion
   bombs, uploads while the model loads, re-ingestion after a model change, concurrent
   retries, shutdown with queued documents).
-* **Model** (`-m model`, 12 tests): the real pinned model. Dimension/normalisation,
+* **Model** (`-m model`, 15 tests): the real pinned model. Dimension/normalisation,
   prefixes, a bilingual EN/DE golden set (MRR 1.0), cross-lingual retrieval, real-tokenizer
   chunk limits, and end-to-end upload → search with exact page citations.
 * **Chat** tests use a scripted answer generator (unit, integration over a real uvicorn
@@ -222,19 +335,55 @@ Run `make help` for the full list.
 
   Each request is recorded (tokens, cost, TTFT), and a cap (`LLM_TEST_BUDGET_USD`, default
   $0.50) stops the run before overspending. `LLM_TEST_REPORT=<file>` writes the ledger.
-  Last runs: 6/6 (M2, about $0.03), 4/4 (M3, $0.028).
+  Last runs: 6/6 (M2, about $0.03), 4/4 (M3, $0.028). The live key fixture is a
+  `SecretStr`, so a failing test's printed arguments never show it.
+* **MCP** (M4): published schemas against the pinned hashes, validation and masked
+  errors, resources, refusal of changed or missing tools, invalid server output,
+  cancellation, environment allowlist (unit, in-memory server); direct-vs-MCP parity of
+  a full agent run and of limit enforcement (integration); and the **real stdio server**
+  spawned by the app: all three tools in an agent run, citations with pages, no keys in
+  the child's environment, cancellation, no surviving child process (model).
+* **Tracing** (M4): span tree and attributes with an in-memory exporter, no content by
+  default, failing exporter and broken SDK swallowed, bounded shutdown, no SDK import
+  when disabled.
+* **Evaluation** (M4): dataset manifest and deterministic PDFs, metric definitions,
+  budget gating, the judge guard with the real Anthropic SDK over a mock transport
+  (cap stop, unbilled errors, ledger), the real RAGAS stack offline, cache atomicity,
+  telemetry off; the retrieval evaluation with thresholds (model). The paid answer
+  evaluation (`-m eval`) runs only through `make eval-answers`.
 * Routine tests never see the API key, even when `.env` holds one: `tests/conftest.py`
   removes `ANTHROPIC_API_KEY` from the environment, and only `-m llm` gets it back.
-* Routine CI never downloads the model and never calls the Anthropic API;
-  `.github/workflows/model.yml` verifies the embedding model separately.
+* Routine CI never downloads the model, never calls the Anthropic API, never needs
+  Langfuse and never installs RAGAS; `.github/workflows/model.yml` verifies the embedding
+  model, the retrieval thresholds and the real stdio MCP server separately.
+* Integration sessions hold an exclusive lock per test database, so two sessions cannot
+  drop each other's database.
 
 ## Documentation
 
 * [Architecture overview](docs/architecture/overview.md) · [ADRs](docs/decisions/)
 * [M1 implementation report](docs/milestones/m1-report.md) · [M1 plan](docs/milestones/m1-plan.md) · [M0 report](docs/milestones/m0-report.md)
+* [M4 implementation report](docs/milestones/m4-report.md) · [M4 plan](docs/milestones/m4-plan.md) · [Evaluation](eval/README.md)
 * [M3 implementation report](docs/milestones/m3-report.md) · [M3 plan](docs/milestones/m3-plan.md)
 * [M2 implementation report](docs/milestones/m2-report.md) · [M2 plan](docs/milestones/m2-plan.md)
-* Learning: [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+* Learning: [M4 guide](docs/learning/m4-learning-guide.md) · [M4 interview prep](docs/learning/m4-interview-prep.md) · [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+
+## Known limitations (M4)
+
+* **Evaluation is synthetic and small** (5 invented documents, 34 answerable questions):
+  it catches regressions in our pipeline, it does not predict quality on real
+  collections. The judge is the generating model (same-model bias) and, under the $0.50
+  cap, scored only 4 of 10 RAG answers in the baseline. See [eval/README.md](eval/README.md).
+* The MCP server is read-only in code (only `SELECT`s) but uses the application's
+  database role; a read-only role is a later item. Each MCP client starts its own server
+  with its own model copy. MCP over HTTP is not offered (no authentication yet).
+* Traces without `TRACE_CONTENT` show where time and money go, not why an answer is
+  wrong. The local Langfuse stack is heavy (six services).
+* Concurrency limits (generations, agent runs) are per process; several API workers
+  would multiply them (an M6 deployment item). The daily budget is already global.
+* Integration test sessions are exclusive per database: a second session (for example
+  `make test-integration` during `make eval-answers`) fails fast instead of dropping the
+  running one's database.
 
 ## Known limitations (M3)
 
@@ -249,7 +398,6 @@ Run `make help` for the full list.
 * Extraction checks each fact's page, not its wording, and reads whole pages from the
   start up to 24,000 characters (stated in the UI before sending; each result reports
   `char_budget` and `chars_sent`).
-* MCP is planned for M4.
 
 ## Known limitations (M2)
 

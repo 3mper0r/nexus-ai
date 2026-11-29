@@ -208,7 +208,7 @@ class LlmUsage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
-        CheckConstraint("kind IN ('answer', 'agent', 'extract')", name="kind_valid"),
+        CheckConstraint("kind IN ('answer', 'agent', 'extract', 'eval')", name="kind_valid"),
         Index("ix_llm_usage_created_at", "created_at"),
         Index("ix_llm_usage_run_id", "run_id"),
     )

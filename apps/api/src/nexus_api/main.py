@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -27,6 +28,8 @@ from nexus_api.embeddings.provider import EmbedderProvider
 from nexus_api.extraction import ClaudeExtractor, ExtractionService, Extractor
 from nexus_api.llm.claude import ClaudeAnswerGenerator
 from nexus_api.llm.generator import AnswerGenerator
+from nexus_api.mcp.client import McpToolExecutor
+from nexus_api.observability import Tracing
 from nexus_api.rag.service import ChatService
 
 # Multipart framing (boundaries, part headers) on top of the file itself.
@@ -43,6 +46,7 @@ def create_app(
     agent_model: AgentModel | None = None,
     tool_executor: ToolExecutor | None = None,
     extractor: Extractor | None = None,
+    tracing: Tracing | None = None,
 ) -> FastAPI:
     """Build a fully configured application.
 
@@ -53,7 +57,9 @@ def create_app(
     ``answer_generator`` injects a generator (tests); by default Claude is used when
     ``ANTHROPIC_API_KEY`` is set, and grounded answers are disabled otherwise.
     ``agent_model``, ``tool_executor`` and ``extractor`` do the same for agent mode and
-    structured extraction (M3).
+    structured extraction (M3). ``tracing`` injects a tracer (tests, with an in-memory
+    exporter); by default Langfuse is used only when ``TRACING_ENABLED`` and its keys
+    are set (M4).
     """
     if settings is None:
         settings = Settings()  # required values come from env
@@ -66,6 +72,8 @@ def create_app(
         app.state.engine = engine
         sessionmaker = create_sessionmaker(engine)
         app.state.sessionmaker = sessionmaker
+        tracer = tracing if tracing is not None else Tracing(settings)
+        app.state.tracing = tracer
         if embedder is not None:
             provider = EmbedderProvider.ready(embedder)
         else:
@@ -77,19 +85,32 @@ def create_app(
         owned_generator: ClaudeAnswerGenerator | None = None
         if generator is None and settings.llm_configured:
             generator = owned_generator = ClaudeAnswerGenerator(settings)
-        chat = ChatService(sessionmaker, provider, settings, generator)
+        chat = ChatService(sessionmaker, provider, settings, generator, tracing=tracer)
         chat.start()
         model = agent_model
         owned_agent_model: ClaudeAgentModel | None = None
         if model is None and settings.llm_configured:
             model = owned_agent_model = ClaudeAgentModel(settings, TOOL_SCHEMAS)
+        executor: ToolExecutor
+        mcp_executor: McpToolExecutor | None = None
+        mcp_connect: asyncio.Task[None] | None = None
+        if tool_executor is not None:
+            executor = tool_executor
+        elif settings.agent_tool_backend == "mcp":
+            # Our own stdio MCP server as a child process; connecting (and loading its
+            # embedding model) runs in the background so startup is not blocked.
+            executor = mcp_executor = McpToolExecutor.stdio(settings)
+            mcp_connect = asyncio.create_task(mcp_executor.start(), name="mcp-connect")
+        else:
+            executor = DatabaseToolExecutor(sessionmaker, provider, settings)
         agent = AgentService(
             sessionmaker,
             settings,
             model,
-            tool_executor or DatabaseToolExecutor(sessionmaker, provider, settings),
+            executor,
             generation_slots=chat.slots,
             ready=lambda: chat.ready,
+            tracing=tracer,
         )
         app.state.agent_service = agent
         owned_extractor: ClaudeExtractor | None = None
@@ -100,6 +121,7 @@ def create_app(
             settings,
             extractor or owned_extractor,
             generation_slots=chat.slots,
+            tracing=tracer,
         )
         app.state.embedder_provider = provider
         app.state.ingestion_runner = runner
@@ -111,6 +133,7 @@ def create_app(
             database=settings.database_url.render_as_string(hide_password=True),
             llm_configured=settings.llm_configured,
             llm_model=settings.llm_model,
+            tracing=tracer.enabled,
         )
         try:
             yield
@@ -123,10 +146,16 @@ def create_app(
                 await owned_generator.aclose()
             if owned_agent_model is not None:
                 await owned_agent_model.aclose()
+            if mcp_connect is not None and not mcp_connect.done():
+                mcp_connect.cancel()
+            if mcp_executor is not None:
+                await mcp_executor.aclose()
             if owned_extractor is not None:
                 await owned_extractor.aclose()
             await provider.shutdown()
             await engine.dispose()
+            if tracing is None:  # an injected tracer belongs to the caller
+                await tracer.shutdown()
             logger.info("application_shutdown")
 
     app = FastAPI(

@@ -36,6 +36,7 @@ from nexus_api.documents.errors import DocumentBusyError, DocumentNotFoundError
 from nexus_api.llm.claude import _token_usage, map_upstream_error
 from nexus_api.llm.generator import GenerationError
 from nexus_api.llm.pricing import PRICES, TokenUsage, cost_usd, reservation_usd
+from nexus_api.observability import DISABLED, NOOP, Observation, Tracing
 from nexus_api.rag import repository
 from nexus_api.rag.errors import LlmBudgetExceededError, LlmBusyError, LlmNotConfiguredError
 from nexus_api.rag.service import GenerationSlots, _seconds_until_utc_midnight
@@ -245,10 +246,12 @@ class ExtractionService:
         extractor: Extractor | None,
         *,
         generation_slots: GenerationSlots,
+        tracing: Tracing = DISABLED,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._settings = settings
         self._extractor = extractor
+        self._tracing = tracing
         self._slots = generation_slots
 
     @property
@@ -269,13 +272,38 @@ class ExtractionService:
                 "Too many answers are being generated. Try again shortly.",
                 headers={"Retry-After": "5"},
             )
+        trace = self._tracing.start(
+            "document.extract",
+            kind="chain",
+            document_id=str(document_id),
+            focus_chars=len(focus or ""),
+        )
+        trace.content(input=focus)
         try:
-            return await self._extract(self._extractor, document_id, focus)
+            result = await self._extract(self._extractor, document_id, focus, trace)
+        except BaseException as exc:
+            trace.end_for(exc)
+            raise
+        else:
+            trace.update(
+                facts=len(result.facts),
+                dropped_facts=result.dropped_facts,
+                pages_covered=len(result.pages_covered),
+                truncated=result.truncated,
+                chars_sent=result.chars_sent,
+                cost_usd=result.cost_usd,
+            )
+            trace.end("ok")
+            return result
         finally:
             self._slots.release()
 
     async def _extract(
-        self, extractor: Extractor, document_id: uuid.UUID, focus: str | None
+        self,
+        extractor: Extractor,
+        document_id: uuid.UUID,
+        focus: str | None,
+        trace: Observation = NOOP,
     ) -> ExtractionResult:
         settings = self._settings
         async with self._sessionmaker() as session:
@@ -327,9 +355,13 @@ class ExtractionService:
             ) from exc
 
         # No database connection is held from here until the settlement below.
+        generation = trace.generation("claude", model=model, chars_sent=chars_sent)
         try:
             reply = await extractor.extract(EXTRACT_SYSTEM_PROMPT, text)
-        except GenerationError as exc:
+        except BaseException as exc:
+            generation.end_for(exc)
+            if not isinstance(exc, GenerationError):
+                raise
             logger.warning("extraction_failed", code=exc.code, detail=exc.detail)
             if not exc.billed:  # rejected before generating: release the reservation
                 await repository.settle_usage(self._sessionmaker, usage_id, Decimal(0))
@@ -338,6 +370,10 @@ class ExtractionService:
         price_model = reply.model if reply.model in PRICES else settings.llm_model
         cost = Decimal(str(cost_usd(price_model, reply.usage)))
         await repository.settle_usage(self._sessionmaker, usage_id, cost)
+        generation.usage(reply.usage, cost)
+        generation.update(stop_reason=reply.stop_reason, structured=reply.output is not None)
+        generation.content(output=reply.output.model_dump(mode="json") if reply.output else None)
+        generation.end("refused" if reply.stop_reason == "refusal" else "ok")
 
         if reply.stop_reason == "refusal":
             raise ExtractionRefusedError("The model declined to extract facts from this document.")

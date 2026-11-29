@@ -1,0 +1,41 @@
+{
+ "unreachable_host": {
+  "init_s": 0.067,
+  "spans_s": 0.0007,
+  "flush_s": 6.298,
+  "shutdown_s": 0.001
+ },
+ "failing_exporter": {
+  "init_s": 0.019,
+  "spans_s": 0.0007,
+  "flush_s": 0.001,
+  "shutdown_s": 0.0,
+  "export_calls": 2
+ },
+ "in_memory": {
+  "init_s": 0.013,
+  "spans_s": 0.0004,
+  "flush_s": 0.0,
+  "shutdown_s": 0.0,
+  "spans": [
+   {
+    "name": "claude",
+    "attrs": {
+     "langfuse.observation.model.name": "claude-sonnet-5-5",
+     "langfuse.observation.usage_details": "{\"input\": 10, \"output\": 5}",
+     "langfuse.observation.cost_details": "{\"total\": 0.001}",
+     "langfuse.observation.type": "generation",
+     "langfuse.observation.output": "SECRET ANSWER TEXT"
+    }
+   },
+   {
+    "name": "chat.answer",
+    "attrs": {
+     "langfuse.internal.is_app_root": "True",
+     "langfuse.observation.type": "span",
+     "langfuse.observation.metadata.k": "\"v\""
+    }
+   }
+  ]
+ }
+}

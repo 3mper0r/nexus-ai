@@ -82,10 +82,9 @@ def _budget_guard(request: pytest.FixtureRequest) -> None:
 
 
 @pytest.fixture(scope="session")
-def settings(live_anthropic_api_key: str | None) -> Settings:
+def settings(live_anthropic_api_key: SecretStr | None) -> Settings:
     try:
-        key = SecretStr(live_anthropic_api_key) if live_anthropic_api_key else None
-        settings = Settings(anthropic_api_key=key)
+        settings = Settings(anthropic_api_key=live_anthropic_api_key)
     except Exception as exc:  # missing DB password etc. when run outside make
         pytest.fail(f"Settings could not be loaded: {exc}", pytrace=False)
     if not settings.llm_configured:

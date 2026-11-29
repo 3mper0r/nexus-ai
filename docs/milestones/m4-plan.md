@@ -1,8 +1,8 @@
 # M4 Implementation Plan: MCP, observability (Langfuse) and evaluation (RAGAS)
 
 * Date: 2026-11-28
-* Status: **Approved 2026-11-28** (decisions below). Not implemented yet; implementation
-  starts with the spike (§3).
+* Status: **Approved 2026-11-28; implemented, audited and accepted 2026-11-29**
+  ([m4-report.md](m4-report.md)).
 * Builds on: M3 (agent mode, tools, ledger). MCP was moved here from M3. Roadmap row 5:
   "Langfuse tracing, RAGAS evaluation".
 * Facts checked on PyPI on 2026-11-28:
@@ -37,6 +37,23 @@ multiply. The daily budget is already global, because reservations go through a
 PostgreSQL advisory lock. Before multi-process deployment, move the slots to a shared
 mechanism, for example database-backed counters under the same lock, or a fixed
 single-worker deployment for the API.
+
+## Capability spike results (2026-11-28)
+
+**Live spend: $0.0664** (cap $0.10). Raw reports are in [m4-spike/](m4-spike/). **Verdict:
+proceed**; every finding has a design answer.
+
+| # | Check | Result | Consequence for the implementation |
+|---|---|---|---|
+| S1 | FastMCP 4.2.6 server + native client (in-memory) | ✓ discovery (strict input schemas, `additionalProperties: false`, `readOnlyHint`), structured JSON results, strict argument validation, internal error details masked, resources and templates, cancellation reaches the server handler, client usable afterwards | Server validates with our Pydantic models; results are structured JSON |
+| S2 | stdio subprocess lifecycle | **Leak:** `StdioTransport` defaults to `keep_alive=True`, so the server process **survives** the client context. With `keep_alive=False` it is gone at once; cancellation over stdio reaches the handler | The client always sets `keep_alive=False` (tested) |
+| S3 | Citations through MCP | MCP has no `search_result` content type | The server returns structured passages (document, source, chunk, page, text); the client rebuilds `search_result` blocks, so the evidence and citation path is unchanged |
+| S4 | Langfuse v5, disabled and failing | Creating a span costs < 1 ms; an unreachable collector costs nothing per request but `flush()` **blocks ~6 s**; a raising exporter is swallowed; **client resources are shared per public key (first configuration wins)**; any `output` passed is exported verbatim | Never flush on the request path; bounded flush at shutdown; tests use unique keys; a `mask` hook drops all input and output as a second line of defence |
+| S5 | Langfuse self-hosted (v4.88) | 6 services (web, worker, ClickHouse, MinIO, Redis, Postgres), **≈ 2.9 GiB RAM** idle, ≈ 3 GB images; only `127.0.0.1:3100` published. End-to-end: a span and a generation with usage and cost stored; **masked output stored as null** (the saved `spike-langfuse-e2e.json` is an early 404 attempt; re-verified with the implementation in `tracing-e2e.json`). v4 runs "events only": reads go through `/api/public/v2/observations` | The Compose profile is reasonable on this machine (30 GiB). Documented as optional |
+| S6 | RAGAS 0.4.4 judge request shape (offline) | `llm_factory(provider="anthropic")` uses instructor **JSON mode**: no tools, no forced `tool_choice`, no `temperature`, `max_tokens` 1024, so it is compatible with Sonnet 5.5. **instructor retries up to 4×** on validation errors | Count every judge request against the cap (HTTP hooks), not every metric |
+| S7 | RAGAS live: Sonnet 5.5 judge + local e5 embeddings | 3 samples × 4 metrics: faithfulness 1.0 / 1.0 / **0.5** (the planted unsupported claim was caught), answer relevancy 0.87–0.97, context precision and recall 1.0. 16 judge calls, ≈ **$0.022 per sample** (4 metrics). **No OpenAI traffic** (hostnames logged) | 40 samples × 4 metrics would exceed $0.50, so the default answer evaluation is sized to fit, and judge results are cached |
+| S8 | RAGAS telemetry | **RAGAS sends usage analytics by default** (`t.explodinggradients.com`, seen in the live run); `RAGAS_DO_NOT_TRACK=true` stops it (verified offline) | The runner sets it before importing ragas; a test enforces it |
+| S9 | `langchain-mcp-adapters` | Requires `mcp<2.0`; fastmcp 4 requires `mcp>=2.3` | Not used (approved decision 2) |
 
 ## 0. Goal
 
@@ -155,15 +172,18 @@ single-worker deployment for the API.
 
 ## 6. Definition of done
 
-- [ ] Spike passes, or the fallbacks are recorded
-- [ ] Claude Desktop / Claude Code can list and call NEXUS tools over stdio; results cite pages
-- [ ] Agent runs on the MCP backend with identical limits, validation, citations and trace
-- [ ] Allowlist and schema-change refusal tested; no network listener by default
-- [ ] Langfuse traces show request → retrieval → model calls (tokens, cost) → tool calls; content off by default (tested)
-- [ ] Reproducible dataset (hash-pinned), retrieval metrics in `model.yml` with thresholds
-- [ ] RAGAS answer evaluation within the cap, cached, ledgered; baseline report for RAG and agent modes
-- [ ] Routine CI unchanged in independence: no key, no Langfuse, no RAGAS install, no network
-- [ ] M1–M3 behaviour unchanged; docs, ADRs, report, learning materials; audit; commit on approval
+Status as of 2026-11-29; evidence in [m4-report.md](m4-report.md) §4–§8.
+
+- [x] Spike passes, or the fallbacks are recorded
+- [x] Claude Desktop / Claude Code can list and call NEXUS tools over stdio; results cite pages (verified with the official MCP SDK client and the README command)
+- [x] Agent runs on the MCP backend with identical limits, validation, citations and trace
+- [x] Allowlist and schema-change refusal tested; no network listener by default
+- [x] Langfuse traces show request → retrieval → model calls (tokens, cost) → tool calls; content off by default (tested)
+- [x] Reproducible dataset (hash-pinned), retrieval metrics in `model.yml` with thresholds
+- [x] RAGAS answer evaluation within the cap, cached, ledgered; baseline report for RAG and agent modes (judge coverage partial under the cap)
+- [x] Routine CI unchanged in independence: no key, no Langfuse, no RAGAS install, no network
+- [x] M1–M3 behaviour unchanged; docs, ADRs, report, learning materials; audit
+- [x] Commit on approval
 
 ## 7. Open questions (resolved 2026-11-28, see Approved decisions)
 

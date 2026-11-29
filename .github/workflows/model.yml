@@ -12,6 +12,11 @@ on:
     paths:
       - apps/api/src/nexus_api/embeddings/**
       - apps/api/src/nexus_api/documents/**
+      - apps/api/src/nexus_api/evaluation/**
+      - apps/api/tests/integration/test_eval_retrieval.py
+      - apps/api/src/nexus_api/mcp/**
+      - apps/api/tests/integration/test_mcp_stdio.py
+      - eval/dataset/**
       - apps/api/uv.lock
       - .github/workflows/model.yml
 

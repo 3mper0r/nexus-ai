@@ -53,6 +53,7 @@ from nexus_api.agent.tools import (
 from nexus_api.core.config import Settings
 from nexus_api.llm.generator import CitationRef, GenerationError, TextDelta
 from nexus_api.llm.pricing import PRICES, TokenUsage, cost_usd, reservation_usd
+from nexus_api.observability import NOOP, Observation
 from nexus_api.rag.citations import CitationResolver, CitationStream
 from nexus_api.rag.context import ContextDocument
 
@@ -190,8 +191,10 @@ class AgentRunner:
         accounting: RunAccounting,
         limits: AgentLimits,
         first_usage_id: uuid.UUID,
+        trace: Observation = NOOP,
     ) -> None:
         self._model = model
+        self._trace = trace  # parent of one generation per model call, one span per tool
         self._executor = executor
         self._accounting = accounting
         self._limits = limits
@@ -342,6 +345,9 @@ class AgentRunner:
         turn: ModelTurn | None = None
         started = time.monotonic()
         self.inflight_usage_id = usage_id
+        generation = self._trace.generation(
+            "claude", model=self._model.model_name, step=step, model_call=calls + 1, final=final
+        )
         try:
             async for item in self._model.stream(messages, tool_choice="none" if final else "auto"):
                 if isinstance(item, ModelTurn):
@@ -357,6 +363,8 @@ class AgentRunner:
             # reservation stays, since the usage of a closed stream is unknown).
             self.inflight_usage_id = None
             self.result.model_calls = calls + 1
+            generation.content(output=answer.text)
+            generation.end("cancelled")
             await asyncio.shield(
                 self._accounting.record_step(
                     StepRecord(
@@ -376,6 +384,7 @@ class AgentRunner:
             # A request rejected before streaming is not billed: release its reservation.
             await self._accounting.settle_call(usage_id, None if exc.billed else Decimal(0))
             self.inflight_usage_id = None
+            generation.end("failed", error=exc.code)
             await self._accounting.record_step(
                 StepRecord(
                     ordinal=step,
@@ -403,6 +412,15 @@ class AgentRunner:
         result.model_calls = calls + 1
         result.model = turn.model
         tool_calls = [] if final else list(turn.message.tool_calls)
+        generation.usage(turn.usage, cost)
+        generation.update(
+            stop_reason=turn.stop_reason,
+            stop_category=turn.stop_category,
+            tool_calls=len(tool_calls),
+            tools=[str(c["name"])[:64] for c in tool_calls],
+        )
+        generation.content(output=answer.text)
+        generation.end("ok")
         await self._accounting.record_step(
             StepRecord(
                 ordinal=step,
@@ -473,6 +491,13 @@ class AgentRunner:
             shown = parsed.model_dump(mode="json") if isinstance(parsed, _Input) else {}
             write(("tool_call", {"step": ordinal, "id": call["id"], "name": name, "input": shown}))
             started = time.monotonic()
+            # Model-chosen names of invalid calls are untrusted text: not a span name.
+            span = self._trace.child(
+                f"tool.{name}" if isinstance(parsed, _Input) else "tool.invalid",
+                kind="tool",
+                step=ordinal,
+            )
+            span.content(input=shown)
             if parsed is None:
                 outcome = error_outcome(
                     "not executed: the tool-call limit for this question has been reached",
@@ -508,6 +533,7 @@ class AgentRunner:
                             input=validated,
                             duration_ms=int((time.monotonic() - started) * 1000),
                         )
+                        span.end("cancelled")
                         await asyncio.shield(self._record_tool_step(cancelled, state))
                         raise
                     status = "error" if outcome.is_error else "ok"
@@ -532,6 +558,9 @@ class AgentRunner:
                     },
                 )
             )
+            # Summaries hold counts, ids and pages, never passage text (ToolOutcome).
+            span.update(**outcome.summary, result_chars=outcome.chars)
+            span.end(status)
             # Persisted as each tool finishes (not after the batch), so a run that is
             # stopped mid-batch keeps the steps that completed.
             if status != "refused":
