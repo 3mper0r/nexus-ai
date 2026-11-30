@@ -40,3 +40,8 @@ Status values: Proposed · Accepted · Superseded.
 | [0033](0033-mcp-access-boundary.md) | MCP access boundary: one user per external server, owner per call when delegated | Accepted |
 | [0034](0034-existing-data-migration.md) | Existing data goes to a bootstrap owner without credentials | Accepted |
 | [0035](0035-product-ui-and-accessibility.md) | One workspace, a small component set, WCAG 2.2 AA with automated and manual checks | Accepted |
+| [0036](0036-deployment-topology-tls-and-operations.md) | One-host Compose deployment behind Caddy, three networks, scripted backups | Accepted |
+| [0037](0037-images-and-single-process-model.md) | Pinned non-root images with the model baked in; exactly one API process; fail-closed configuration | Accepted |
+| [0038](0038-security-headers-and-nonce-csp.md) | Nonce-based CSP with dynamic rendering; Partial Prerendering given up | Accepted |
+| [0039](0039-supply-chain-scanning-and-release.md) | Dependency, image and secret scanning in CI; release gated on audit and green CI | Accepted |
+| [0040](0040-least-privilege-database-roles.md) | Least-privilege database roles: administrator, schema owner, runtime | Accepted |

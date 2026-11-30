@@ -1,0 +1,215 @@
+# NEXUS AI production deployment (M6, ADR 0036). One host, Docker Compose.
+#
+#   make deploy-init      # once: deploy/.env (settings) and deploy/.env.db (credentials)
+#   make deploy-up        # build, migrate, start; waits until healthy
+#
+# Topology (amendments A.2, A.3):
+#   Internet ─▶ caddy (80/443, the only published ports) ─edge─▶ web ─app─▶ api ─db─▶ postgres
+#   * edge: caddy and web.
+#   * app:  web and api. Not internal, so the API can reach api.anthropic.com. The web
+#           container has a fixed address; the API trusts exactly that address.
+#   * db:   api and postgres. internal: true, no route to the internet.
+#   Neither the API nor PostgreSQL publishes a port.
+#
+# Database roles (M6 audit F13, ADR 0040): three credentials from deploy/.env.db, which
+# is read for interpolation only (--env-file), never handed to a container whole:
+#   * administrator (POSTGRES_USER): postgres itself and the one-shot db-init only;
+#   * nexus_owner: owns the schema, runs migrations (migrate only);
+#   * nexus_app: rows only (SELECT/INSERT/UPDATE/DELETE); the API's only credential.
+# deploy/.env (application settings, no database password) is the env_file of migrate
+# and api. The web container gets no database credential at all.
+
+name: ${COMPOSE_PROJECT_NAME:-nexus-prod}
+
+x-api-environment: &api-environment
+  APP_ENV: production
+  LOG_FORMAT: json
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  API_HOST: 0.0.0.0
+  # Exactly the web container (fixed address below): the only peer whose stated client
+  # IP the API accepts.
+  TRUSTED_PROXY_IPS: ${WEB_IP:-172.30.10.10}/32
+  CORS_ORIGINS: https://${NEXUS_DOMAIN:-localhost}
+  WEB_CONCURRENCY: "1"
+  POSTGRES_DB: ${POSTGRES_DB:?set in deploy/.env.db}
+
+services:
+  postgres:
+    # pgvector 0.8.7 / PostgreSQL 17 with Debian security updates, running as the postgres
+    # user without gosu (deploy/postgres.Dockerfile, M6 audit F8, F11).
+    image: nexus-postgres:${NEXUS_VERSION:-local}
+    build:
+      context: .
+      dockerfile: postgres.Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set in deploy/.env.db}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in deploy/.env.db}
+      POSTGRES_DB: ${POSTGRES_DB:?set in deploy/.env.db}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [db]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    # Starts as the postgres user (no gosu, no root): no capabilities needed (audit F8).
+    cap_drop: [ALL]
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1g}
+
+  # Administrator, one-shot (ADR 0040): creates or repairs the owner and runtime roles,
+  # pgvector, ownership and grants (idempotent; also after a restore). Runs as the
+  # nexus-api image's code but holds only database credentials, no application settings.
+  db-init:
+    image: nexus-api:${NEXUS_VERSION:-local}
+    command: ["python", "-m", "nexus_api.db.roles"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?set in deploy/.env.db}
+      POSTGRES_USER: ${POSTGRES_USER:?set in deploy/.env.db}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in deploy/.env.db}
+      NEXUS_OWNER_PASSWORD: ${NEXUS_OWNER_PASSWORD:?set in deploy/.env.db}
+      NEXUS_APP_PASSWORD: ${NEXUS_APP_PASSWORD:?set in deploy/.env.db}
+    networks: [db]
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+
+  migrate:
+    image: nexus-api:${NEXUS_VERSION:-local}
+    build:
+      context: ..
+      dockerfile: deploy/api.Dockerfile
+      args: {VERSION: "${NEXUS_VERSION:-local}", REVISION: "${NEXUS_REVISION:-unknown}"}
+    command: ["alembic", "upgrade", "head"]
+    env_file: ${NEXUS_ENV_FILE:-.env}
+    environment:
+      <<: *api-environment
+      POSTGRES_USER: nexus_owner # schema owner (ADR 0040)
+      POSTGRES_PASSWORD: ${NEXUS_OWNER_PASSWORD:?set in deploy/.env.db}
+    networks: [db]
+    depends_on:
+      db-init: {condition: service_completed_successfully}
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    # No privilege escalation (M6 audit F8): no Linux capabilities, and the images contain
+    # no setuid/setgid programs. (no-new-privileges is not set: with AppArmor on older
+    # kernels it makes every exec fail, seen with Docker 29 on kernel 5.4.)
+    cap_drop: [ALL]
+
+  api:
+    image: nexus-api:${NEXUS_VERSION:-local}
+    restart: unless-stopped
+    env_file: ${NEXUS_ENV_FILE:-.env}
+    environment:
+      <<: *api-environment
+      POSTGRES_USER: nexus_app # runtime role: rows only; refuses to start otherwise
+      POSTGRES_PASSWORD: ${NEXUS_APP_PASSWORD:?set in deploy/.env.db}
+    networks: [app, db]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy}
+    # Readiness (database reachable, model loaded): web and caddy wait for a ready API.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+    read_only: true
+    tmpfs: [/tmp]
+    # No privilege escalation (M6 audit F8): no Linux capabilities, and the images contain
+    # no setuid/setgid programs. (no-new-privileges is not set: with AppArmor on older
+    # kernels it makes every exec fail, seen with Docker 29 on kernel 5.4.)
+    cap_drop: [ALL]
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits: {cpus: "2.0", memory: 2560m}
+
+  web:
+    image: nexus-web:${NEXUS_VERSION:-local}
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+      args: {VERSION: "${NEXUS_VERSION:-local}", REVISION: "${NEXUS_REVISION:-unknown}"}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      API_BASE_URL: http://api:8000
+      API_TIMEOUT_MS: "10000"
+      # Caddy is the one trusted hop in front of Next.js and overwrites X-Forwarded-For.
+      TRUSTED_PROXY_HOPS: "1"
+    networks:
+      edge: {}
+      app: {ipv4_address: "${WEB_IP:-172.30.10.10}"}
+    depends_on:
+      api: {condition: service_healthy}
+    read_only: true
+    tmpfs: [/tmp, /app/.next/cache]
+    # No privilege escalation (M6 audit F8): no Linux capabilities, and the images contain
+    # no setuid/setgid programs. (no-new-privileges is not set: with AppArmor on older
+    # kernels it makes every exec fail, seen with Docker 29 on kernel 5.4.)
+    cap_drop: [ALL]
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512m}
+
+  caddy:
+    # 2.11.9 (M6 audit F11: 2.10.2 had 106 fixable HIGH/CRITICAL findings).
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      NEXUS_DOMAIN: ${NEXUS_DOMAIN:-localhost}
+      ACME_EMAIL: ${ACME_EMAIL:-admin@localhost}
+      # HSTS only for a real domain (deploy-init sets it); 0 for localhost demos.
+      HSTS_MAX_AGE: ${HSTS_MAX_AGE:-0}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE] # ports 80 and 443
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2020/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      web: {condition: service_healthy}
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128m}
+
+networks:
+  edge: {}
+  app:
+    ipam:
+      config:
+        - subnet: ${APP_SUBNET:-172.30.10.0/24}
+  db:
+    internal: true
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

@@ -2,7 +2,9 @@
 
 An AI engineering platform built as a production-quality portfolio project.
 
-> **Status: Milestone 5 (accounts, isolation, workspace).** PDFs are ingested and embedded
+> **Status: v1.0.0 candidate (M6: production deployment).** One command deploys NEXUS
+> on a single host with HTTPS (Caddy), hardened containers and fail-closed
+> configuration; see [Deploy](#deploy-production). PDFs are ingested and embedded
 > locally (M1). In `/chat`, **RAG mode** answers from one retrieval pass and **Agent mode**
 > researches with three read-only tools (search, list documents, read pages) in a bounded
 > LangGraph loop. Both answer **only from retrieved passages**, streamed live, with every
@@ -40,6 +42,7 @@ An AI engineering platform built as a production-quality portfolio project.
 | Observability | Langfuse tracing (self-hosted, optional Compose project): request → retrieval → each model call (tokens, cost) → each tool call. Off by default, metadata only, failures never reach requests, bounded shutdown |
 | Evaluation | Hash-pinned bilingual dataset (5 documents, 40 questions); retrieval metrics (hit@k, recall@k, MRR, nDCG, page accuracy) with thresholds in CI; paid answer evaluation (RAG vs agent) with deterministic checks and a RAGAS judge under one $0.50 cap |
 | Frontend | Next.js 16 App Router, strict TypeScript, Tailwind v4, `/documents`, `/search`, `/chat` (RAG/Agent switch, streaming Markdown answers, live research trace with tool progress and retrieved sources, citation chips and sources, Stop, budget panel), "Key facts" on `/documents`, `/status` |
+| Deployment (M6) | Docker Compose behind Caddy (automatic HTTPS), three networks (database without egress), non-root read-only images with the model baked in, nonce CSP and security headers, fail-closed configuration, exactly one API process (advisory lock), migrations as a one-shot service, backup/restore with an isolated drill |
 | Quality | Ruff, mypy (strict), pytest (unit · real-DB integration · real-model), ESLint, `tsc`, GitHub Actions (routine CI + separate model workflow) |
 
 ## Repository layout
@@ -141,6 +144,23 @@ curl http://127.0.0.1:8000/api/v1/documents/<id>                    # poll until
 curl -H 'Content-Type: application/json' -d '{"query":"Was ist ein topologischer Raum?","top_k":3}' \
      http://127.0.0.1:8000/api/v1/search
 ```
+
+## Deploy (production)
+
+Single host, Docker Compose, HTTPS. Full guide: [docs/deployment.md](docs/deployment.md).
+
+```bash
+make deploy-init        # deploy/.env (settings) + deploy/.env.db (generated DB credentials)
+make deploy-build       # images: API (model baked in) and web
+make deploy-up          # migrate, start, wait until healthy → https://localhost
+make deploy-admin ARGS="create-user --email you@example.org"
+```
+
+For a real domain: `NEXUS_DOMAIN=nexus.example.org make deploy-init`, set `ACME_EMAIL`,
+open ports 80 and 443. Operations: `make deploy-ps`, `deploy-logs`, `deploy-backup`,
+`deploy-restore FILE=…`, `deploy-drill` (isolated restore drill) and
+`deploy-acceptance` (isolated end-to-end check of the deployed stack). An Anthropic API
+key is optional; without it, chat, agent and extraction are disabled.
 
 ## Use NEXUS from Claude Desktop or Claude Code (MCP)
 
@@ -322,14 +342,19 @@ Run `make help` for the full list.
 | `make e2e` | Browser tests (Playwright + axe) against the scripted backend; no API cost. Set `PLAYWRIGHT_CHANNEL=chrome` where Playwright's Chromium is unavailable |
 | `make security-mutants` | Mutation testing of the 19 security checks (owner filters, CSRF, guard, sessions, budget, MCP): each must make a test fail. Test database only; about 35 minutes; `ARGS="M06 M15"` selects |
 | `make admin ARGS="…"` | `create-user`, `set-password`, `list-users` (passwords by hidden prompt or `--password-stdin`) |
+| `make deploy-init` / `-build` / `-up` / `-down` / `-ps` / `-logs` | Production deployment (Compose project `nexus-prod`, see [docs/deployment.md](docs/deployment.md)) |
+| `make deploy-admin ARGS="…"` | `nexus-admin` inside the deployed API |
+| `make deploy-backup` / `make deploy-restore FILE=…` | Back up / **destructively** restore the deployed database (checksum, typed confirmation) |
+| `make deploy-drill` | Backup and restore drill in an isolated throwaway deployment (`nexus-drill`) |
+| `make deploy-acceptance` | Deployed-stack acceptance in an isolated deployment (`nexus-accept`): exposure, egress, offline model, fail-closed checks, browser suite through Caddy. No API key |
 
 ## Testing strategy
 
-* **Unit** (`tests/unit`, 270 tests): hermetic. Real ASGI app in-process, database on a closed
+* **Unit** (`tests/unit`, 301 tests): hermetic. Real ASGI app in-process, database on a closed
   port, a deterministic feature-hashing embedder instead of the neural model, PDFs generated
   in-test (no binary fixtures). Covers chunking invariants, PDF validation/normalisation,
   filename sanitising, size limits (declared and streamed), error contracts, configuration.
-* **Integration** (`-m integration`, 142 tests): real PostgreSQL in a throwaway
+* **Integration** (`-m integration`, 185 tests): real PostgreSQL in a throwaway
   `<db>_test` database. Covers ingestion end to end, deduplication incl. concurrent
   duplicates, failure paths, graceful and crash interruption, the bounded queue, "no
   connection held while embedding", cascade delete, keyset pagination, HNSW usage, filtered
@@ -399,84 +424,110 @@ Run `make help` for the full list.
   change signing out another browser, upload/search/extraction, RAG and agent chat, two
   users in two browsers, CSRF rejection, axe scans of every page, keyboard flows and a
   phone viewport.
+* **Deployed stack** (M6, `make deploy-acceptance`, `deploy/acceptance.sh` and
+  `apps/web/e2e/deploy`): the production images in an isolated Compose project behind
+  Caddy over HTTPS. Exposure (only Caddy publishes ports, API and database unreachable
+  from other networks, no database egress, TLS reachability of `api.anthropic.com`),
+  offline model load, fail-closed startup (second process, worker count, placeholder
+  password, insecure web settings), and 8 browser tests (including streaming with scripted models and the 404 CSP check): security headers with a fresh
+  nonce and zero CSP violations on every page, upload with the real model, search with
+  citations, isolation, password change, axe, and forged forwarding headers against the
+  login throttle. `make deploy-drill`: backup, destroy, restore, identical fingerprints.
+* **Production configuration** (M6, `tests/unit/test_production_config.py`,
+  `tests/integration/test_single_process.py`): every fail-closed rule, no secret in
+  errors, the single-process lock.
+* **Database roles** (ADR 0040, `tests/integration/test_db_roles.py` and the deployed
+  acceptance):
+  * every application flow runs as the runtime role `nexus_app`;
+  * 24 privileged operations are refused in the tests and 28 in the deployment;
+  * tables created by later migrations are granted but not alterable;
+  * production refuses a privileged role;
+  * each container holds only its own credential.
 * Integration sessions hold an exclusive lock per test database, so two sessions cannot
   drop each other's database.
 
 ## Documentation
 
-* [Architecture overview](docs/architecture/overview.md) · [ADRs](docs/decisions/)
+* [Portfolio case study](docs/portfolio.md) · [Deployment guide](docs/deployment.md) · [CHANGELOG](CHANGELOG.md)
+* [Architecture overview](docs/architecture/overview.md) (diagrams) · [ADRs](docs/decisions/) · [Image findings](docs/security/image-findings.md)
+* [M6 implementation report](docs/milestones/m6-report.md) · [M6 plan](docs/milestones/m6-plan.md)
 * [M1 implementation report](docs/milestones/m1-report.md) · [M1 plan](docs/milestones/m1-plan.md) · [M0 report](docs/milestones/m0-report.md)
 * [M5 implementation report](docs/milestones/m5-report.md) · [M5 plan](docs/milestones/m5-plan.md)
 * [M4 implementation report](docs/milestones/m4-report.md) · [M4 plan](docs/milestones/m4-plan.md) · [Evaluation](eval/README.md)
 * [M3 implementation report](docs/milestones/m3-report.md) · [M3 plan](docs/milestones/m3-plan.md)
 * [M2 implementation report](docs/milestones/m2-report.md) · [M2 plan](docs/milestones/m2-plan.md)
-* Learning: [M5 guide](docs/learning/m5-learning-guide.md) · [M5 interview prep](docs/learning/m5-interview-prep.md) · [M4 guide](docs/learning/m4-learning-guide.md) · [M4 interview prep](docs/learning/m4-interview-prep.md) · [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
+* Learning: [M6 guide](docs/learning/m6-learning-guide.md) · [M6 interview prep](docs/learning/m6-interview-prep.md) · [M5 guide](docs/learning/m5-learning-guide.md) · [M5 interview prep](docs/learning/m5-interview-prep.md) · [M4 guide](docs/learning/m4-learning-guide.md) · [M4 interview prep](docs/learning/m4-interview-prep.md) · [M3 guide](docs/learning/m3-learning-guide.md) · [M3 interview prep](docs/learning/m3-interview-prep.md) · [M2 guide](docs/learning/m2-learning-guide.md) · [M2 interview prep](docs/learning/m2-interview-prep.md) · [M1 guide](docs/learning/m1-learning-guide.md) · [M1 interview prep](docs/learning/m1-interview-prep.md) · [M0 guide](docs/learning/m0-learning-guide.md) · [M0 interview prep](docs/learning/m0-interview-prep.md)
 
-## Known limitations (M5)
+## Known limitations (v1.0)
 
-* No MFA, email verification or password reset by email (`make admin` resets).
-  Registration cannot hide that an address is already registered (it answers with a
-  generic refusal and is throttled; it is closed in production by default).
-* Login throttling is in memory and per process; it resets on restart. Per-IP limits need
-  a trusted reverse proxy (`TRUSTED_PROXY_HOPS`); without one only the per-account
-  limit applies.
-* The global daily budget is shared by all users (each also has their own cap).
-* Signed-in streams and agent runs that are already running finish after logout or a
-  password change (they were authorized when they started; every new request is checked).
-* Not yet deployable on the public internet: HTTPS, containers and multi-process limits
-  are M6.
+Consolidated from M1–M6; the milestone reports have the measurements behind each item.
 
-## Known limitations (M4)
+**Deployment and operations**
+* One host and **exactly one API process** (enforced, ADR 0037): concurrency slots,
+  login throttling and the ingestion queue are in memory. Scale vertically only.
+* Login throttling resets on restart. Ingestion is not durable: a crash fails in-flight
+  documents (re-upload retries them); a crash mid-answer or mid-run leaves it
+  `interrupted` (no resume).
+* The API (and web) container keeps general internet egress (needed for Anthropic); an
+  allowlist proxy is a future improvement. The database network has no egress.
+* The API connects as `nexus_app`, which can read and write rows only (ADR 0040).
+  Remaining exposure if an SQL injection existed (none is known): PostgreSQL's XML
+  parser (libxml2, unfixed CVEs) stays reachable through the `xml` type. Every role
+  can also change its own password, which would lock the API out until the next
+  `make deploy-up`.
+* Search waits for the embedding model while a document is being indexed: measured 5.7 s
+  median and 7.4 s at worst during a 150-page ingestion with concurrent searches. The web
+  layer's API timeout is 10 s.
+* Docker Engine 28 or newer is required (older engines expose unpublished container
+  ports to routed traffic); `make deploy-up` checks it.
+* Backups are logical dumps: the recovery point is the last backup (no PITR). Original
+  PDF files are not kept, only their text and chunks.
+* Images are built locally (no registry), reproducible in their inputs but not
+  bit-for-bit (Debian security updates at build time). Unfixed OS findings are assessed
+  in [docs/security/image-findings.md](docs/security/image-findings.md).
+* Pages render dynamically (nonce CSP; no Partial Prerendering). `style-src-attr
+  'unsafe-inline'` remains for React style attributes (ADR 0038).
 
-* **Evaluation is synthetic and small** (5 invented documents, 34 answerable questions):
-  it catches regressions in our pipeline, it does not predict quality on real
-  collections. The judge is the generating model (same-model bias) and, under the $0.50
-  cap, scored only 4 of 10 RAG answers in the baseline. See [eval/README.md](eval/README.md).
-* The MCP server is read-only in code (only `SELECT`s) but uses the application's
-  database role; a read-only role is a later item. Each MCP client starts its own server
-  with its own model copy. MCP over HTTP is not offered (no authentication yet).
-* Traces without `TRACE_CONTENT` show where time and money go, not why an answer is
-  wrong. The local Langfuse stack is heavy (six services).
-* Concurrency limits (generations, agent runs) are per process; several API workers
-  would multiply them (an M6 deployment item). The daily budget is already global.
-* Integration test sessions are exclusive per database: a second session (for example
-  `make test-integration` during `make eval-answers`) fails fast instead of dropping the
-  running one's database.
+**Accounts and security**
+* No MFA, email verification or password reset by email (`make deploy-admin` resets).
+  Registration, when opened, cannot hide that an address exists (generic refusal,
+  throttled); it is closed in production by default.
+* Streams and agent runs already running finish after logout or a password change (they
+  were authorized when they started; every new request is checked).
+* The global daily budget is shared by all users (each also has their own cap), and its
+  total is visible to signed-in users.
+* MCP is a local developer feature (stdio), not part of the deployment. It is read-only
+  in code but uses the application's database role; people who can read the database or
+  start the MCP server are outside the per-user boundary (ADR 0033).
 
-## Known limitations (M3)
-
-* Agent runs cost more and take longer than RAG answers. Measured: $0.02 for a
-  three-call run, 7 s; the first tool decision takes about 1.5–5 s at effort `medium`.
-  Reservations are conservative, so a tight run cap stops research early; the answer then
-  says what is missing.
-* Prompt caching covers the tools and the system prompt; tool results inside one run are
-  not cached (an option for M4).
-* A crash mid-run leaves the run `interrupted`; there is no resume (no checkpointer).
-* Agent mode does not take a document scope; the agent chooses its searches.
-* Extraction checks each fact's page, not its wording, and reads whole pages from the
-  start up to 24,000 characters (stated in the UI before sending; each result reports
-  `char_budget` and `chars_sent`).
-
-## Known limitations (M2)
-
-* Grounded answers send passages and questions to Anthropic (disclosed in the UI). Costs
-  are computed from public prices (measured: $0.0014–0.0075 per answer, TTFT ≈ 0.7–1.0 s).
-  The daily budget is enforced conservatively: each question reserves about $0.03, and a
-  cancelled or failed answer keeps that reservation because its usage is never reported.
-  Spend is kept in a ledger (`llm_usage`), so deleting conversations does not reset it.
-* No query rewriting: very terse follow-ups rely on the previous question being added to
+**Answers, agent and extraction**
+* Grounded answers send passages and questions to Anthropic (disclosed in the UI). The
+  budget is enforced conservatively: each question reserves about $0.03, and a cancelled
+  or failed answer keeps its reservation.
+* No query rewriting; very terse follow-ups rely on the previous question being added to
   the retrieval query.
-* A citation marker that the model places inside a raw HTML line renders as text (the
-  source is still listed).
+* Agent runs cost more and take longer than RAG answers; a tight run cap stops research
+  early (the answer says what is missing). Agent mode takes no document scope. Tool
+  results inside a run are not prompt-cached.
+* Extraction checks each fact's page, not its wording, and reads at most 24,000
+  characters.
+* A citation marker inside a raw HTML line renders as text (the source is still listed).
 
-## Known limitations (M1)
+**Ingestion and search**
+* pypdf extraction: no OCR (scanned PDFs fail with `no_extractable_text`), weak on math
+  and figure labels, running headers and footers stay in passages.
+* Similarity ranking only: no hybrid keyword search, re-ranking or relevance threshold.
+  Search slows to about 0.3–1 s while a document is being embedded.
 
-* No authentication/authorization or rate limiting (M5). The API binds to loopback.
-* In-process ingestion is not durable: a crash fails in-flight documents (re-upload retries
-  them), and only one API process is supported (ADR 0012).
-* pypdf extraction: no OCR (scanned PDFs fail with `no_extractable_text`), math symbols and
-  figure labels extract poorly, running headers/footers stay in passages (ADR 0010).
-* Search ranks by similarity only: no hybrid keyword search, no re-ranking, no relevance
-  threshold (e5 scores are compressed). Search slows to ~0.3–1 s while a document is being
-  embedded (shared inference lock).
-* No Dockerfiles for the API or web app; only PostgreSQL is containerised.
+**Evaluation and observability**
+* The evaluation corpus is synthetic and small (5 documents, 40 questions); the judge is
+  the generating model and scored only part of the answers under the $0.50 cap
+  ([eval/README.md](eval/README.md)).
+* Traces without `TRACE_CONTENT` show where time and money go, not why an answer is
+  wrong. The local Langfuse stack is heavy (six services) and is not part of the
+  deployment.
+
+**Accessibility**
+* Automated WCAG 2.2 AA checks (axe), keyboard, reflow and text-spacing tests pass;
+  checks that need assistive technology (screen readers, voice control) were not run
+  (M5 report §6).

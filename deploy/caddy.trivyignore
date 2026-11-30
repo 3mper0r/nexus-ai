@@ -1,0 +1,11 @@
+# Caddy image findings accepted after assessment (M6 audit F11, amendment A.5).
+# Each entry expires; CI fails again after the date unless the finding is re-assessed.
+# Details: docs/security/image-findings.md.
+
+# golang.org/x/net/html DoS on crafted HTML. Fixed in x/net 0.62.0; no Caddy release
+# with it yet. Only the templates and markdown handlers parse HTML; neither is used.
+CVE-2026-78661 exp:2027-02-28
+
+# go-jose DoS on crafted RSA JWKs (no fix for v3). Only Caddy's ACME server (acme_server)
+# parses client-supplied JWKs; it is not configured (Caddy is an ACME client here).
+CVE-2026-116587 exp:2027-02-28

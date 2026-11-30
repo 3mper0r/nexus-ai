@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.conftest import SettingsFactory
+from tests.conftest import PRODUCTION, SettingsFactory
 from tests.integration.conftest import UnsafeTestDatabaseError, resolve_test_database_name
 
 
@@ -17,7 +17,7 @@ def test_derives_isolated_test_database_name(make_settings: SettingsFactory) -> 
 
 def test_refuses_production_configuration(make_settings: SettingsFactory) -> None:
     with pytest.raises(UnsafeTestDatabaseError, match="APP_ENV=production"):
-        resolve_test_database_name(make_settings(app_env="production"))
+        resolve_test_database_name(make_settings(**PRODUCTION))
 
 
 @pytest.mark.parametrize(

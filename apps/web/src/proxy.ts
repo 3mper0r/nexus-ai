@@ -21,6 +21,37 @@ function randomToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/**
+ * Content Security Policy with a fresh nonce per request (M6, amendment A.1). Next.js
+ * reads the nonce from this request header and puts it on its own inline and external
+ * scripts; 'strict-dynamic' lets those scripts load the app's chunks. Inline script
+ * hashes are not an option: the per-request payload scripts differ on every response.
+ */
+export function contentSecurityPolicy(nonce: string, isDev: boolean): string {
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ""}`,
+    // Elements need the nonce; style attributes (React style={{...}}) cannot carry one.
+    `style-src-elem 'self' 'nonce-${nonce}'`,
+    "style-src-attr 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["X-Content-Type-Options", "nosniff"],
+  ["X-Frame-Options", "DENY"],
+  ["Referrer-Policy", "same-origin"],
+  ["Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()"],
+  ["Cross-Origin-Opener-Policy", "same-origin"],
+];
+
 export function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
   const isPublic = PUBLIC_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
@@ -32,8 +63,12 @@ export function proxy(request: NextRequest) {
     return NextResponse.redirect(login);
   }
 
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))));
+  const csp = contentSecurityPolicy(nonce, process.env.NODE_ENV === "development");
   const forwarded = new Headers(request.headers);
   forwarded.set("x-nexus-path", `${pathname}${search}`);
+  forwarded.set("x-nonce", nonce);
+  forwarded.set("content-security-policy", csp);
   let csrf: string | undefined;
   if (isPublic && !request.cookies.get(PRE_AUTH_CSRF_COOKIE)?.value) {
     csrf = randomToken();
@@ -41,6 +76,9 @@ export function proxy(request: NextRequest) {
     forwarded.set("cookie", `${cookie ? `${cookie}; ` : ""}${PRE_AUTH_CSRF_COOKIE}=${csrf}`);
   }
   const response = NextResponse.next({ request: { headers: forwarded } });
+  response.headers.set("Content-Security-Policy", csp);
+  // Also set by Caddy; here too so they hold without the edge proxy (M6, ADR 0038).
+  for (const [name, value] of SECURITY_HEADERS) response.headers.set(name, value);
   if (csrf) {
     response.cookies.set(PRE_AUTH_CSRF_COOKIE, csrf, {
       httpOnly: true,

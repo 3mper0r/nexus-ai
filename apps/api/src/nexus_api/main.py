@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -22,7 +24,9 @@ from nexus_api.core.config import Settings
 from nexus_api.core.errors import register_exception_handlers
 from nexus_api.core.logging import configure_logging
 from nexus_api.core.request_id import REQUEST_ID_HEADER, RequestIdMiddleware
+from nexus_api.core.single_process import ProcessLock
 from nexus_api.db.engine import create_engine, create_sessionmaker
+from nexus_api.db.roles import runtime_role_problems
 from nexus_api.documents.ingestion import IngestionRunner
 from nexus_api.embeddings.base import Embedder
 from nexus_api.embeddings.provider import EmbedderProvider
@@ -37,6 +41,10 @@ from nexus_api.rag.service import ChatService
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 logger = structlog.stdlib.get_logger(__name__)
+
+
+class UnsafeDatabaseRoleError(RuntimeError):
+    """The API's database role is more privileged than the runtime role may be."""
 
 
 def create_app(
@@ -69,6 +77,36 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine(settings)
+        # Production: exactly one API process (M6). Fails closed before anything starts.
+        # The watchdog re-takes a lock lost with its database session (audit F3) and stops
+        # this process gracefully if another process holds it meanwhile.
+        process_lock = (
+            ProcessLock(engine, on_lost=lambda: os.kill(os.getpid(), signal.SIGTERM))
+            if settings.is_production
+            else None
+        )
+        if settings.is_production:
+            # Least privilege (ADR 0040): refuse to run with a role that could alter the
+            # schema, manage roles or reach server files and programs. Fails closed.
+            try:
+                async with engine.connect() as conn:
+                    problems = await runtime_role_problems(conn)
+            except BaseException:
+                await engine.dispose()
+                raise
+            if problems:
+                await engine.dispose()
+                raise UnsafeDatabaseRoleError(
+                    "unsafe database role for the API: " + "; ".join(problems) + " (ADR 0040)"
+                )
+        if process_lock is not None:
+            try:
+                await process_lock.acquire()
+            except BaseException:
+                await engine.dispose()
+                raise
+            process_lock.start_watchdog()
+        app.state.process_lock = process_lock
         app.state.settings = settings
         app.state.engine = engine
         sessionmaker = create_sessionmaker(engine)
@@ -155,6 +193,8 @@ def create_app(
             if owned_extractor is not None:
                 await owned_extractor.aclose()
             await provider.shutdown()
+            if process_lock is not None:
+                await process_lock.release()
             await engine.dispose()
             if tracing is None:  # an injected tracer belongs to the caller
                 await tracer.shutdown()

@@ -1,9 +1,89 @@
-# Architecture overview (as of M5)
+# Architecture overview (as of M6, v1.0)
 
 This document describes what is **implemented**. Planned components are listed
 separately and explicitly marked as such.
 
-## System context
+## Diagrams (M6)
+
+Mermaid diagrams, rendered by GitHub. The production topology (Caddy, three networks) is
+in [the deployment guide](../deployment.md#topology).
+
+### System context
+
+```mermaid
+flowchart LR
+  person([User]) -- HTTPS --> nexus[NEXUS AI<br/>Caddy → Next.js → FastAPI → PostgreSQL]
+  nexus -- "Messages API (optional key,<br/>question + passages)" --> anthropic[(Anthropic API)]
+  dev([Developer]) -. "MCP over stdio (local)" .-> mcp[nexus-mcp]
+  mcp --> db[(PostgreSQL)]
+  nexus -. "traces, metadata only (optional, local)" .-> langfuse[(Langfuse)]
+```
+
+### Request flow: session, CSRF and ownership
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant C as Caddy
+  participant W as Next.js (proxy.ts, Server Action)
+  participant A as FastAPI
+  participant P as PostgreSQL
+  B->>C: POST (cookie __Host-nexus_session, Origin)
+  C->>W: X-Forwarded-For = TCP peer (forged headers dropped)
+  W->>W: per-request CSP nonce; Origin must match the host
+  W->>A: Authorization: Bearer <session>, X-CSRF-Token, X-Forwarded-For (from trusted hop)
+  A->>P: session lookup by token hash (not revoked, not expired)
+  A->>A: CSRF token matches the session; throttle by client IP
+  A->>P: query scoped by owner_id (service and SQL)
+  P-->>A: only the owner's rows
+  A-->>W: JSON or SSE
+  W-->>B: HTML / RSC stream with nonced scripts
+```
+
+### Data model and ownership
+
+```mermaid
+erDiagram
+  users ||--o{ user_sessions : "signs in (CASCADE)"
+  users ||--o{ documents : "owns (RESTRICT)"
+  users ||--o{ conversations : "owns (RESTRICT)"
+  users |o--o{ llm_usage : "is charged (SET NULL)"
+  documents ||--o{ chunks : "split into (CASCADE)"
+  conversations ||--o{ messages : "contains (CASCADE)"
+  conversations ||--o{ agent_runs : "has (CASCADE)"
+  messages ||--o| agent_runs : "answered by"
+  agent_runs ||--o{ agent_steps : "records (CASCADE)"
+  chunks {
+    uuid id
+    text text
+    vector embedding "384-d, HNSW cosine"
+    int page_start
+    int page_end
+  }
+```
+
+### Grounded answer (RAG mode; agent mode loops tools within limits)
+
+```mermaid
+sequenceDiagram
+  participant W as Next.js route handler
+  participant A as ChatService
+  participant R as Retrieval (pgvector)
+  participant L as Claude (Messages API)
+  participant D as PostgreSQL
+  W->>A: question (owner, conversation)
+  A->>D: reserve budget (global + per user), take a generation slot
+  A->>R: embed query (local e5), search the owner's chunks
+  R-->>A: passages with pages
+  A->>L: search_result blocks + recent turns (streaming)
+  L-->>A: text deltas + citations
+  A-->>W: SSE meta, delta, citation events
+  A->>A: validate every citation against the sent passages
+  A->>D: store answer (complete / cancelled / failed), settle the ledger
+```
+
+## System context (development)
 
 ```text
  Browser
@@ -374,6 +454,17 @@ src/
 
 ## Infrastructure
 
+* **Production (M6):** `deploy/compose.yaml`, Compose project `nexus-prod`:
+  * Caddy: the only published ports, TLS, the header policy;
+  * the web and API images;
+  * the one-shot `db-init` (administrator: roles and grants) and `migrate` (schema
+    owner);
+  * PostgreSQL on an internal network.
+
+  Database roles (ADR 0040): the API connects as `nexus_app` and may read and write
+  rows only. Details and operations:
+  [deployment guide](../deployment.md); decisions: ADRs 0036–0039.
+* **Development** (below): only PostgreSQL in Docker.
 * `compose.yaml` with explicit project name `nexus` → container `nexus-postgres-1`,
   network `nexus_default`, volume `nexus_pgdata`. Isolated from other Compose projects.
 * Port published on **loopback only** (`127.0.0.1:5434`). The host PostgreSQL on 5432
@@ -387,7 +478,7 @@ src/
 
 ## CI (`.github/workflows/ci.yml`)
 
-Three parallel jobs on `ubuntu-24.04`:
+Five jobs on `ubuntu-24.04` (every action pinned by commit SHA; Dependabot weekly):
 
 * **backend**: Python from `.python-version`, uv 0.13.9 (via `astral-sh/setup-uv` pinned to the
   v10.4.0 commit SHA), `uv sync --locked`, ruff
@@ -400,6 +491,18 @@ Three parallel jobs on `ubuntu-24.04`:
 * **e2e** (M5): Playwright and axe against the production web build and the scripted
   demo API (`tests.e2e.demo_app`: real sessions, ownership, retrieval, citations and SSE;
   scripted models; hash embedder) on a throwaway `nexus_e2e` database. No API key.
+* **audit** (M6): pip-audit on the locked production dependencies, `npm audit
+  --audit-level=high`, gitleaks over the full history.
+* **images** (M6, after backend and frontend):
+  * builds the API, web and database images;
+  * runs Trivy on all four deployed images including Caddy, failing on fixable
+    HIGH/CRITICAL findings without an expiring, documented exception;
+  * runs the isolated backup and restore drill, including a damaged backup;
+  * runs the deployed-stack acceptance through Caddy:
+    * exposure with positive controls, egress, the edge, hardening;
+    * offline model, fail-closed checks, database-restart resilience;
+    * the browser suite;
+    * scripted-model streaming and interruption checks.
 
 `.github/workflows/model.yml` (separate): downloads the pinned model (cached by revision)
 and runs `pytest -m model` (real-model tests and end-to-end ingestion/search) on manual
@@ -411,8 +514,10 @@ installed in CI; the paid answer evaluation is local and opt-in only.
 Live Anthropic API tests (`-m llm`) are opt-in, local only; routine CI uses fakes and
 offline wire-format contract tests.
 
-## Planned (not implemented)
+## Not implemented (future improvements)
 
-Containerised API/web, HTTPS deployment, shared concurrency limits and login throttling
-across processes, a read-only database role for MCP, and a durable job queue (M6).
-MCP over HTTP with OAuth, MFA and email verification are not planned yet.
+Several API processes with shared limits and throttling (one process is enforced
+instead, ADR 0037), a durable job queue, a read-only database role for MCP, an egress
+allowlist proxy, point-in-time recovery, publishing images to a registry, MCP over HTTP
+with OAuth, MFA, email verification and password reset by email, OCR, hybrid search and
+re-ranking.

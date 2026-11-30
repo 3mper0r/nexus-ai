@@ -181,7 +181,8 @@ def create_demo_app() -> FastAPI:
     return create_app(
         Settings(),
         embedder=embedder,
-        answer_generator=DemoGenerator(),
+        # NEXUS_DEMO_DELAY_S slows the answer (seconds per word) for interruption tests.
+        answer_generator=DemoGenerator(delay=float(os.environ.get("NEXUS_DEMO_DELAY_S", "0.03"))),
         agent_model=DemoAgentModel(),
         extractor=DemoExtractor(),
     )

@@ -3,3 +3,4 @@
 /e2e/.tmp/
 /test-results/
 /playwright-report/
+/playwright-report-deploy/

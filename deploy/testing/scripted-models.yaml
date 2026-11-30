@@ -1,0 +1,14 @@
+# TEST ONLY (M6 audit): the production API image serving the scripted demo models of the
+# CI browser job (tests.e2e.demo_app: deterministic answers, agent and extraction; no
+# API key, no paid calls), so streaming and answer rendering can be verified through
+# the real Caddy → Next.js → API chain. Used by deploy/acceptance.sh only; never in a
+# real deployment.
+services:
+  api:
+    command: ["uvicorn", "tests.e2e.demo_app:create_demo_app", "--factory", "--host", "0.0.0.0",
+              "--port", "8000", "--workers", "1", "--timeout-graceful-shutdown", "25",
+              "--no-access-log", "--no-server-header", "--no-proxy-headers"]
+    environment:
+      NEXUS_DEMO_DELAY_S: ${NEXUS_DEMO_DELAY_S:-0.03}
+    volumes:
+      - ../apps/api/tests:/app/tests:ro

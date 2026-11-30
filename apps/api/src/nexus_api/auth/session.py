@@ -67,13 +67,22 @@ def client_ip(request: Request, settings: Settings) -> str | None:
     peer = request.client.host if request.client else None
     if peer is None:
         return None
-    if peer in settings.trusted_proxy_ips:
+    if _is_trusted(peer, settings.trusted_proxy_ips):
         stated = request.headers.get(CLIENT_IP_HEADER, "").strip()
         try:
             return str(ipaddress.ip_address(stated)) if stated else None
         except ValueError:
             return None
     return peer
+
+
+def _is_trusted(peer: str, trusted: list[str]) -> bool:
+    """Exact addresses or CIDR ranges (M6: the web container's fixed address)."""
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return any(address in ipaddress.ip_network(entry, strict=False) for entry in trusted)
 
 
 async def authenticate(

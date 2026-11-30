@@ -1,0 +1,49 @@
+# NEXUS AI edge proxy (M6, ADR 0036): TLS, security headers, forwarding to the web app.
+#
+# * A real domain (NEXUS_DOMAIN=nexus.example.org) gets a Let's Encrypt certificate
+#   automatically; "localhost" gets one from Caddy's local CA (demos, CI).
+# * X-Forwarded-For is OVERWRITTEN with the TCP peer's address, and the other
+#   client-IP headers are removed: a client cannot choose the IP the API throttles on
+#   (amendment A.2).
+# * The Content-Security-Policy (with its per-request nonce) comes from Next.js.
+
+{
+	admin off
+	# Let's Encrypt contact. Required for a real domain (make deploy-up checks it); the
+	# default only serves localhost, where Caddy's local CA never uses it.
+	email {$ACME_EMAIL}
+}
+
+# Container health check only (port 2020 is not published).
+:2020 {
+	respond /health "ok" 200
+}
+
+{$NEXUS_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age={$HSTS_MAX_AGE}; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+	}
+
+	request_body {
+		# Uploads: 20 MiB PDFs plus multipart framing (the API enforces the exact limit).
+		max_size 22MB
+	}
+
+	reverse_proxy web:3000 {
+		header_up X-Forwarded-For {remote_host}
+		header_up -X-Real-IP
+		header_up -Forwarded
+		header_up -X-Nexus-Client-IP
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {hostport}
+	}
+}

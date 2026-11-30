@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from nexus_api.core.config import Settings
-from tests.conftest import SettingsFactory
+from tests.conftest import PRODUCTION, SettingsFactory
 
 
 def test_defaults_are_local_development_values(make_settings: SettingsFactory) -> None:
@@ -60,7 +62,7 @@ def test_rejects_non_positive_health_timeout(make_settings: SettingsFactory) -> 
 
 def test_production_requires_json_logs(make_settings: SettingsFactory) -> None:
     with pytest.raises(ValidationError, match="LOG_FORMAT must be 'json'"):
-        make_settings(app_env="production", log_format="console")
+        make_settings(**PRODUCTION | {"log_format": "console"})
 
 
 def test_database_url_escapes_and_masks_password(make_settings: SettingsFactory) -> None:
@@ -112,3 +114,26 @@ def test_rejects_inconsistent_m1_settings(
 ) -> None:
     with pytest.raises(ValidationError, match=message):
         make_settings(**overrides)
+
+
+def test_trusted_proxies_parse_as_a_plain_comma_separated_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (CI #7): pydantic-settings decoded list fields as JSON, so the value
+    from .env.example ("127.0.0.1,::1") stopped the e2e API from starting in CI."""
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1, 172.30.0.10/32")
+    settings = Settings(postgres_password=SecretStr("x" * 20))
+    assert settings.trusted_proxy_ips == ["127.0.0.1", "::1", "172.30.0.10/32"]
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "not-an-ip")
+    with pytest.raises(ValidationError, match="TRUSTED_PROXY_IPS"):
+        Settings(postgres_password=SecretStr("x" * 20))
+
+
+def test_the_env_template_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every value in .env.example must be accepted by Settings (CI copies it)."""
+    template = Path(__file__).resolve().parents[4] / ".env.example"
+    for line in template.read_text().splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            monkeypatch.setenv(key.strip(), value.strip())
+    Settings()

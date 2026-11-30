@@ -40,3 +40,10 @@ eval/results/
 
 # security_mutants.py crash-safe backups (restored on the next run)
 apps/api/.mutation-backup/
+
+# Production deployment (M6): secrets and backups never in git
+deploy/.env
+deploy/.env.*
+!deploy/.env.production.example
+!deploy/.env.db.example
+deploy/backups/

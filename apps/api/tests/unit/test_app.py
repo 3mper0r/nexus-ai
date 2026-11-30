@@ -6,10 +6,11 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 
 from nexus_api.main import create_app
-from tests.conftest import ClientFactory, SettingsFactory
+from tests.conftest import PRODUCTION, ClientFactory, SettingsFactory
 
 
 async def test_starts_and_stops_without_database(
@@ -86,10 +87,11 @@ async def test_readiness_check_is_bounded_by_timeout(
     assert elapsed < 1.5
 
 
-async def test_docs_are_disabled_in_production(
-    make_settings: SettingsFactory, client_for: ClientFactory
-) -> None:
-    async with client_for(create_app(make_settings(app_env="production"))) as client:
+async def test_docs_are_disabled_in_production(make_settings: SettingsFactory) -> None:
+    # No lifespan: in production it takes the single-process lock, which needs a database.
+    app = create_app(make_settings(**PRODUCTION))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
         assert (await client.get("/docs")).status_code == 404
         assert (await client.get("/openapi.json")).status_code == 404
 

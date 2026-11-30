@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Request, Response, status
 from pydantic import BaseModel
 
 from nexus_api.api.deps import EmbedderProviderDep, EngineDep, SettingsDep
@@ -28,7 +28,7 @@ class LivenessResponse(BaseModel):
 class DependencyCheck(BaseModel):
     status: Literal["up", "down"]
     latency_ms: float | None = None
-    error: FailureReason | Literal["loading"] | None = None
+    error: FailureReason | Literal["loading", "lost"] | None = None
 
 
 class ReadinessResponse(BaseModel):
@@ -47,6 +47,7 @@ async def liveness() -> LivenessResponse:
     responses={status.HTTP_503_SERVICE_UNAVAILABLE: {"model": ReadinessResponse}},
 )
 async def readiness(
+    request: Request,
     response: Response,
     engine: EngineDep,
     settings: SettingsDep,
@@ -65,10 +66,16 @@ async def readiness(
         if model_state == "ready"
         else ("loading" if model_state == "loading" else "unavailable"),
     )
+    checks = {"database": database_check, "embedding_model": model_check}
     ready = db.is_up and model_state == "ready"
+    # Production (M6 audit F3): not ready while the single-process lock is lost.
+    process_lock = getattr(request.app.state, "process_lock", None)
+    if process_lock is not None:
+        checks["single_process_lock"] = DependencyCheck(
+            status="up" if process_lock.held else "down",
+            error=None if process_lock.held else "lost",
+        )
+        ready = ready and process_lock.held
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-    return ReadinessResponse(
-        status="ready" if ready else "not_ready",
-        checks={"database": database_check, "embedding_model": model_check},
-    )
+    return ReadinessResponse(status="ready" if ready else "not_ready", checks=checks)

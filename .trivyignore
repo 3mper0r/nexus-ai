@@ -1,0 +1,4 @@
+# Image findings accepted after assessment (M6, amendment A.5). CI fails only on HIGH or
+# CRITICAL findings that have a fix (--ignore-unfixed); this file is for findings that
+# have a fix but do not apply. Each entry: reason, assessment link, review date.
+# Assessment: docs/security/image-findings.md. Currently empty: no fixable finding remains.

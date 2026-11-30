@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -17,6 +17,7 @@ from nexus_api.core.config import Settings
 from nexus_api.core.logging import configure_logging
 from nexus_api.db import models as _models  # noqa: F401 - registers tables on Base.metadata
 from nexus_api.db.base import Base
+from nexus_api.db.roles import RUNTIME_ROLE
 
 config = context.config
 
@@ -48,6 +49,16 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()
+        # The runtime role never touches Alembic's table (ADR 0040). A fresh install
+        # creates it here, and the owner's default privileges would have granted it.
+        connection.execute(
+            text(
+                "DO $$ BEGIN IF to_regclass('public.alembic_version') IS NOT NULL "  # noqa: S608 - constant role name
+                f"AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{RUNTIME_ROLE}') THEN "
+                f"REVOKE ALL ON TABLE public.alembic_version FROM {RUNTIME_ROLE}; "
+                "END IF; END $$"
+            )
+        )
 
 
 async def run_async_migrations() -> None:

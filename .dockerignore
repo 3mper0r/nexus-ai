@@ -1,0 +1,26 @@
+# Build context is the repository root (M6). Nothing secret, local or generated goes in.
+**/.env
+**/.env.*
+!**/.env.example
+!deploy/.env.production.example
+!deploy/.env.db.example
+.git
+.github
+**/__pycache__
+**/*.pyc
+**/.venv
+**/.mypy_cache
+**/.ruff_cache
+**/.pytest_cache
+**/.mutation-backup
+**/node_modules
+apps/web/.next
+apps/web/test-results
+apps/web/playwright-report
+apps/web/e2e
+eval/results
+deploy/backups
+deploy/.env
+docs
+*.md
+!apps/web/**/*.md

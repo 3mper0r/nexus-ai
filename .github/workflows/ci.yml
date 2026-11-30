@@ -47,10 +47,10 @@ jobs:
       POSTGRES_DB: nexus
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Python (from .python-version)
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version-file: .python-version
 
@@ -98,10 +98,10 @@ jobs:
       NEXT_TELEMETRY_DISABLED: "1"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Node.js (from .nvmrc)
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -157,10 +157,10 @@ jobs:
       POSTGRES_DB: nexus
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Python (from .python-version)
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version-file: .python-version
 
@@ -176,7 +176,7 @@ jobs:
         run: uv sync --locked
 
       - name: Set up Node.js (from .nvmrc)
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -198,8 +198,103 @@ jobs:
 
       - name: Report (on failure)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (node24)
         with:
           name: playwright-report
           path: apps/web/playwright-report
+          retention-days: 7
+
+  audit:
+    # M6 (D11, A.5): known-vulnerable dependencies and committed secrets. Free tools only.
+    name: Dependency and secret audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0 # gitleaks scans the whole history
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+
+      - name: pip-audit (locked production dependencies)
+        working-directory: apps/api
+        run: |
+          uv export --locked --no-dev --no-emit-project --format requirements-txt -q > "$RUNNER_TEMP/requirements.txt"
+          # Not --strict: torch's CPU build (+cpu) comes from the PyTorch index, which
+          # pip-audit cannot look up; the Trivy image scan covers it (lang-pkgs).
+          uvx pip-audit@2.10.1 -r "$RUNNER_TEMP/requirements.txt" --disable-pip --no-deps
+
+      - name: Set up Node.js (from .nvmrc)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: npm audit (high and critical)
+        working-directory: apps/web
+        run: npm audit --audit-level=high
+
+      - name: gitleaks (full history, redacted)
+        run: >-
+          docker run --rm -v "$PWD:/repo:ro"
+          zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --redact --no-banner --exit-code 1
+
+  images:
+    # M6 (D2, D10, A.3-A.7): build the production images, scan them, deploy them in an
+    # isolated Compose project and run the deployed-stack acceptance. No API key.
+    name: Images, scan and deployed-stack acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [backend, frontend]
+    env:
+      NEXUS_VERSION: ci
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Build images
+        run: make deploy-build NEXUS_VERSION=ci
+
+      # Every image the deployment runs (M6 audit F11: Caddy and PostgreSQL were not
+      # scanned). Fails on HIGH/CRITICAL findings that have a fix; unfixed findings are
+      # assessed in docs/security/image-findings.md. Exceptions: .trivyignore (ours) and
+      # deploy/caddy.trivyignore, each entry with a reason and an expiry date.
+      - name: Trivy (HIGH/CRITICAL with an available fix, all deployed images)
+        run: |
+          scan() {
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/$2:/ignore:ro" \
+              aquasec/trivy:0.69.1@sha256:1c78ed1ef824ab8bb05b04359d186e4c1229d0b3e67005faacb54a7d71974f73 \
+              image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /ignore \
+              --exit-code 1 --no-progress "$1"
+          }
+          scan nexus-api:ci .trivyignore
+          scan nexus-web:ci .trivyignore
+          scan nexus-postgres:ci .trivyignore
+          scan "$(sed -n 's/^ *image: \(caddy:[^ ]*\)$/\1/p' deploy/compose.yaml)" deploy/caddy.trivyignore
+
+      - name: Set up Node.js (from .nvmrc)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Playwright with Chromium
+        working-directory: apps/web
+        run: npm ci && npx playwright install --with-deps chromium
+
+      - name: Backup and restore drill (isolated project)
+        run: make deploy-drill NEXUS_VERSION=ci
+
+      - name: Deployed-stack acceptance (isolated project)
+        run: make deploy-acceptance NEXUS_VERSION=ci
+
+      - name: Report (on failure)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (node24)
+        with:
+          name: playwright-report-deploy
+          path: apps/web/playwright-report-deploy
           retention-days: 7

@@ -167,3 +167,55 @@ eval-answers: check-env ## PAID answer evaluation with RAGAS (needs `uv sync --g
 	cd $(API_DIR) && uv sync --locked --group eval --quiet
 	cd $(API_DIR) && EVAL_ANSWERS_CONFIRM=1 EVAL_REPORT=$(EVAL_RESULTS)/answers-$(EVAL_STAMP).json \
 		uv run --group eval --env-file $(ENV_FILE) pytest -m eval tests/integration/test_eval_answers.py
+
+##@ Deployment (M6: Docker Compose project nexus-prod, see docs/deployment.md)
+
+NEXUS_VERSION ?= local
+NEXUS_REVISION := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+# Classic builder when the buildx plugin is missing (CI runners have BuildKit).
+DOCKER_BUILD_ENV := $(shell docker buildx version >/dev/null 2>&1 || echo DOCKER_BUILDKIT=0)
+# Two env files (ADR 0040): settings, and database credentials for interpolation only.
+DEPLOY := cd deploy && NEXUS_VERSION=$(NEXUS_VERSION) docker compose --env-file .env --env-file .env.db -p nexus-prod
+
+.PHONY: deploy-init deploy-build deploy-up deploy-down deploy-ps deploy-logs deploy-admin \
+	deploy-backup deploy-restore deploy-drill deploy-acceptance
+
+deploy-init: ## Create deploy/.env (settings) and deploy/.env.db (generated DB credentials)
+	deploy/init-env.sh
+
+deploy-build: ## Build the API, web and database images (pinned bases, baked model)
+	$(DOCKER_BUILD_ENV) docker build -f deploy/api.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
+		--build-arg REVISION=$(NEXUS_REVISION) -t nexus-api:$(NEXUS_VERSION) .
+	$(DOCKER_BUILD_ENV) docker build -f deploy/web.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
+		--build-arg REVISION=$(NEXUS_REVISION) -t nexus-web:$(NEXUS_VERSION) .
+	$(DOCKER_BUILD_ENV) docker build -f deploy/postgres.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
+		-t nexus-postgres:$(NEXUS_VERSION) deploy
+
+deploy-up: ## Migrate and start the stack; waits until every service is healthy
+	deploy/preflight.sh
+	$(DEPLOY) up -d --wait --no-build
+
+deploy-down: ## Stop the stack (data volumes are kept)
+	$(DEPLOY) down
+
+deploy-ps: ## Service status and health
+	$(DEPLOY) ps
+
+deploy-logs: ## Follow the logs of all services
+	$(DEPLOY) logs -f --tail=100
+
+deploy-admin: ## Account administration, e.g. make deploy-admin ARGS="create-user --email you@example.com"
+	$(DEPLOY) exec api nexus-admin $(ARGS)
+
+deploy-backup: ## Back up the database to deploy/backups/ (pg_dump, checksum, retention)
+	deploy/backup.sh
+
+deploy-restore: ## DESTRUCTIVE: restore FILE=deploy/backups/<file>.dump (asks for confirmation)
+	@test -n "$(FILE)" || { echo "usage: make deploy-restore FILE=deploy/backups/<file>.dump"; exit 1; }
+	deploy/restore.sh "$(abspath $(FILE))"
+
+deploy-drill: ## Backup and restore drill in an isolated throwaway deployment (nexus-drill)
+	deploy/drill.sh
+
+deploy-acceptance: ## Deployed-stack acceptance in an isolated deployment (nexus-accept)
+	deploy/acceptance.sh

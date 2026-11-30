@@ -8,6 +8,7 @@ where an env file lives on disk.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from pathlib import Path
 from typing import Annotated, Literal
@@ -29,6 +30,50 @@ EMBEDDING_RESERVED_TOKENS = 16
 _COMMIT_HASH = re.compile(r"^[0-9a-f]{40}$")
 
 
+_PLACEHOLDER_SECRETS = ("change-me", "changeme", "example", "placeholder", "password", "secret")
+_KNOWN_WEAK = {"postgres", "nexus", "nexus-ci-only", "admin", "root"}
+
+
+def production_problems(settings: Settings) -> list[str]:
+    """Why ``settings`` is unsafe for production (fail closed, M6 amendment A.7)."""
+    problems: list[str] = []
+    if settings.log_format != "json":
+        problems.append("LOG_FORMAT must be 'json'")
+    password = settings.postgres_password.get_secret_value()
+    lowered = password.lower()
+    if (
+        len(password) < 16
+        or lowered in _KNOWN_WEAK
+        or any(marker in lowered for marker in _PLACEHOLDER_SECRETS)
+    ):
+        problems.append("POSTGRES_PASSWORD is a placeholder or shorter than 16 characters")
+    key = settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else ""
+    if key and any(marker in key.lower() for marker in _PLACEHOLDER_SECRETS):
+        problems.append("ANTHROPIC_API_KEY is a placeholder (leave it empty to disable answers)")
+    if any(not origin.startswith("https://") for origin in settings.cors_origins):
+        problems.append("CORS_ORIGINS must list https:// origins only")
+    if not settings.trusted_proxy_ips:
+        problems.append("TRUSTED_PROXY_IPS must name the web server's address")
+    for entry in settings.trusted_proxy_ips:
+        network = ipaddress.ip_network(entry, strict=False)
+        too_wide = network.prefixlen < (24 if network.version == 4 else 64)
+        if too_wide or not (network.is_private or network.is_loopback):
+            problems.append(
+                "TRUSTED_PROXY_IPS must be private addresses or narrow ranges "
+                "(at most /24 for IPv4, /64 for IPv6) of the web server"
+            )
+            break
+    if settings.registration_enabled is None:
+        problems.append("REGISTRATION_ENABLED must be set explicitly (true or false)")
+    if settings.trace_content:
+        problems.append("TRACE_CONTENT must be false")
+    if settings.llm_daily_budget_usd <= 0 or settings.user_daily_budget_usd <= 0:
+        problems.append("LLM_DAILY_BUDGET_USD and USER_DAILY_BUDGET_USD must be positive")
+    if settings.web_concurrency is not None and settings.web_concurrency > 1:
+        problems.append("WEB_CONCURRENCY must be 1: exactly one API process is supported")
+    return problems
+
+
 class Settings(BaseSettings):
     """Validated, immutable application settings."""
 
@@ -37,6 +82,11 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
         frozen=True,
+        # M6: an empty variable means "unset" (REGISTRATION_ENABLED= was a parse error),
+        # and validation errors never echo their input: the raw environment holds
+        # secrets (POSTGRES_PASSWORD, ANTHROPIC_API_KEY) and startup errors reach logs.
+        env_ignore_empty=True,
+        hide_input_in_errors=True,
     )
 
     # --- Application ---------------------------------------------------------
@@ -147,7 +197,11 @@ class Settings(BaseSettings):
     # Per-user daily cap (M5, ADR 0032), inside the global LLM_DAILY_BUDGET_USD.
     user_daily_budget_usd: float = Field(default=0.50, ge=0, le=1000)
     # TCP peers allowed to state the client IP (X-Nexus-Client-IP): our Next.js server.
-    trusted_proxy_ips: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    # Addresses or CIDR ranges, comma-separated. NoDecode: the environment value is a
+    # plain list, not JSON (CI regression: "127.0.0.1,::1" failed to parse).
+    trusted_proxy_ips: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"]
+    )
     login_max_failures_per_account: int = Field(default=5, ge=1, le=100)
     login_max_failures_per_ip: int = Field(default=50, ge=1, le=10_000)
     login_window_seconds: int = Field(default=900, ge=10, le=86_400)
@@ -157,6 +211,10 @@ class Settings(BaseSettings):
     nexus_mcp_user: str | None = None
     # Set only by the API for its own child (delegated: owner per call in _meta).
     nexus_mcp_mode: Literal["external", "delegated"] = "external"
+
+    # --- Deployment (M6, ADR 0037) -----------------------------------------------------
+    # uvicorn reads WEB_CONCURRENCY as its worker count; only one process is supported.
+    web_concurrency: int | None = Field(default=None, ge=0)
 
     # --- Structured extraction (M3, ADR 0025)
     extract_context_char_budget: int = Field(default=24_000, ge=1_000, le=200_000)
@@ -190,6 +248,18 @@ class Settings(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def _validate_proxies(cls, entries: list[str]) -> list[str]:
+        for entry in entries:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                raise ValueError(
+                    f"TRUSTED_PROXY_IPS entry {entry!r} is not an IP address or CIDR range"
+                ) from None
+        return entries
+
     @field_validator("embedding_model_revision")
     @classmethod
     def _validate_revision(cls, revision: str) -> str:
@@ -199,8 +269,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_production(self) -> Settings:
-        if self.app_env == "production" and self.log_format != "json":
-            raise ValueError("LOG_FORMAT must be 'json' when APP_ENV is 'production'")
+        if self.app_env == "production":
+            problems = production_problems(self)
+            if problems:
+                # Names only, never values: secrets must not reach logs (M6, amendment A.7).
+                raise ValueError("unsafe production configuration: " + "; ".join(problems))
         if self.session_absolute_days < self.session_ttl_days:
             raise ValueError("SESSION_ABSOLUTE_DAYS must be >= SESSION_TTL_DAYS")
         return self

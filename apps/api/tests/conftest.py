@@ -22,6 +22,16 @@ from nexus_api.embeddings.base import Embedder
 
 SettingsFactory = Callable[..., Settings]
 
+# A valid production configuration for tests (M6): every fail-closed check passes.
+PRODUCTION: dict[str, Any] = {
+    "app_env": "production",
+    "log_format": "json",
+    "postgres_password": "Kq7v-test-only-9xMz-4rTw",
+    "cors_origins": "https://nexus.example.org",
+    "trusted_proxy_ips": "172.30.10.10/32",
+    "registration_enabled": False,
+}
+
 # Routine tests must never reach the paid API, even when .env holds a real key
 # (`make test` loads .env). The key is taken out of the environment before any test
 # or fixture builds Settings; only the opt-in live tests (marker ``llm``) get it back,

@@ -94,6 +94,11 @@ test("content reflows at 200 % zoom on a desktop (1280 px at 200 % = 640 px)", a
   }
 });
 
+test.describe("user style overrides", () => {
+  // A user's own stylesheet (as a bookmarklet or extension applies it) is not subject to
+  // the page's CSP; Playwright's injected <style> is, so the test bypasses it (M6).
+  test.use({ bypassCSP: true });
+
 test("text spacing overrides do not break the layout (WCAG 1.4.12)", async ({ page }) => {
   await signUp(page);
   for (const path of ["/", "/documents", "/search", "/chat", "/account", "/status"]) {
@@ -108,4 +113,5 @@ test("text spacing overrides do not break the layout (WCAG 1.4.12)", async ({ pa
     );
     expect(overflow, `${path} overflows with text spacing`).toBeLessThanOrEqual(1);
   }
+});
 });

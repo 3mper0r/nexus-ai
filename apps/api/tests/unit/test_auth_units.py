@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from starlette.requests import Request
 
 from nexus_api.auth import tokens
@@ -13,7 +14,7 @@ from nexus_api.auth.emails import InvalidEmailError, normalise_email
 from nexus_api.auth.passwords import Passwords, WeakPasswordError, check_policy
 from nexus_api.auth.session import bearer_token, client_ip
 from nexus_api.auth.throttle import FailureWindow
-from tests.conftest import SettingsFactory
+from tests.conftest import PRODUCTION, SettingsFactory
 
 
 @pytest.mark.parametrize(
@@ -142,12 +143,12 @@ def test_bearer_token_parsing_is_strict() -> None:
     assert bearer_token(_request({})) is None
 
 
-def test_registration_is_closed_in_production_by_default(make_settings: SettingsFactory) -> None:
-    assert make_settings().registration_open
-    assert not make_settings(app_env="production", log_format="json").registration_open
-    assert make_settings(
-        app_env="production", log_format="json", registration_enabled=True
-    ).registration_open
+def test_registration_is_an_explicit_choice_in_production(make_settings: SettingsFactory) -> None:
+    assert make_settings().registration_open  # open locally by default
+    assert not make_settings(**PRODUCTION).registration_open  # PRODUCTION sets False
+    assert make_settings(**PRODUCTION | {"registration_enabled": True}).registration_open
+    with pytest.raises(ValidationError, match="REGISTRATION_ENABLED must be set"):
+        make_settings(**PRODUCTION | {"registration_enabled": None})
 
 
 def test_every_non_public_router_sits_behind_the_session_guard() -> None:

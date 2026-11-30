@@ -1,0 +1,21 @@
+# M6 (D11): weekly update proposals; every update still passes CI before a human merges.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: uv
+    directory: /apps/api
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+  - package-ecosystem: npm
+    directory: /apps/web
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+  # Base images of deploy/*.Dockerfile (literal FROM lines) and Caddy in compose.yaml.
+  - package-ecosystem: docker
+    directories: [/deploy]
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose
+    directories: [/deploy]
+    schedule: { interval: weekly }
