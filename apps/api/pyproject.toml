@@ -6,7 +6,7 @@ requires-python = ">=3.12,<3.13"
 # Ranges are bounded to the current major/minor line; exact versions are pinned in uv.lock.
 dependencies = [
     "fastapi>=0.165,<0.166",
-    "uvicorn[standard]>=0.54,<0.55",
+    "uvicorn[standard]>=0.55.0,<0.56",
     "pydantic>=2.12,<3",
     "pydantic-settings>=2.16,<3",
     "sqlalchemy[asyncio]>=2.0.40,<2.1",
