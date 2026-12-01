@@ -1,13 +1,16 @@
 # M6 implementation report: production readiness (v1.0.0 candidate)
 
 * Date: 2026-11-30. Plan: [m6-plan.md](m6-plan.md) (`c2180ef`, amendments §A binding).
-* State: **implemented, independently audited (§10), fixes verified; not committed, not
-  tagged.** Pending: your release approval, the commit, your push, green remote CI on
-  that commit, then the tag.
+* State: **implemented, independently audited (§10), committed as `d3a75b4` and pushed;
+  remote CI green on that commit.** The post-push CI investigation and its fixes are in §12
+  (one further commit). Pending: your push of that commit, green remote CI on it, then
+  the `v1.0.0` tag.
 * **Paid API calls: none. Spend: $0.00.** The exposed key was never used; no key was
   configured in any deployment.
-* The development database was not modified: revision `0006`, same documents and
-  conversations before and after. Every destructive test ran in its own Compose project
+* The development database was not modified **during M6** (revision `0006`, same
+  documents and conversations). On 2026-12-01, during the CI investigation, it was
+  migrated to `0007` by mistake. It was verified intact, and a fail-closed guard now
+  prevents it (§12.3). Every destructive test ran in its own Compose project
   (`nexus-spike`, `nexus-drill`, `nexus-accept`) or in the throwaway test databases.
 
 ## 1. Preflight
@@ -173,11 +176,11 @@ Other measurements:
 | # | Item | Status |
 |---|---|---|
 | 1 | Exposed key revoked; fresh key only in `deploy/.env`; gitleaks clean | gitleaks clean (§11.5); **revocation to be confirmed by you** |
-| 2 | Audited, committed, pushed, remote CI green on that commit | audit **done** (§10), F13 implemented and audited (§11); commit, push and CI **pending** |
+| 2 | Audited, committed, pushed, remote CI green on that commit | audit **done** (§10), F13 implemented and audited (§11); `d3a75b4` pushed, CI green; the §12 fix commit: push and CI **pending** |
 | 3 | Acceptance on a clean clone and restore drill | passed locally after the audit fixes (fresh isolated projects, rebuilt images); repeat in CI |
 | 4 | Production configuration review | enforced by fail-closed startup, including the database role; template defaults: registration closed, budgets set, tracing content off; generated, distinct credentials in `deploy/.env.db` (mode 600) |
 | 5 | Docs reviewed | written; **your review pending** |
-| 6 | Versions 1.0.0, CHANGELOG dated | versions done; CHANGELOG says "unreleased" until the tag date |
+| 6 | Versions 1.0.0, CHANGELOG dated | **done**: 1.0.0 dated 2026-12-01 |
 | 7 | Annotated tag `v1.0.0` | **not created** (A.8) |
 
 ## 10. Independent adversarial audit (2026-11-30)
@@ -440,3 +443,168 @@ Before the tag:
 3. **Remote CI** must be green on that exact commit: `backend`, `frontend`, `e2e`,
    `audit` and `images`. The four-image Trivy gate, the drill and the extended
    acceptance have only run locally so far (§A.8).
+
+## 12. Post-push CI investigation and release fixes (2026-12-01)
+
+`d3a75b4` was pushed. **Its remote CI is fully green:** 12 of 12 check runs passed,
+including `backend`, `frontend`, `e2e`, `audit`, `images`, both embedding-model runs and
+the Dependabot jobs. The red runs belonged to five Dependabot pull requests (other
+commits), opened right after the push. Raw logs need a token; the failing jobs and steps
+were read through the public API, and every failure was reproduced locally.
+
+### 12.1 Failures and root causes
+
+| Run (Dependabot PR) | Failed step | Root cause | Class |
+|---|---|---|---|
+| uv 0.13.10 (Dockerfile only) | Backend integration | **Race in the cancellation path** (C1 below); about 1 run in 25 | **Application defect** |
+| SQLAlchemy 2.1.9 | mypy | 2.1 types `Select[T]` where 2.0 typed `Select[tuple[T]]`; one annotation fit only 2.0 | Upgrade compatibility |
+| react-dom 19.3.1 | `npm ci` (frontend, e2e) | react-dom 19.3.1 needs react ^19.3.1; bumped alone → `ERESOLVE` | Dependabot configuration |
+| TypeScript 7.0.2 | ESLint | typescript-eslint refuses to load with TypeScript 7 | Dependabot configuration (upstream not ready) |
+| python 3.15.2 base image | Build images | The lock requires Python `==3.12.*`, downloads are off: the build fails closed, as it must | Dependabot configuration |
+
+**Found on the way (CI was green, but should not have been):** the Node 26 base-image PR
+passed although `engines` allows only Node 24. `web.Dockerfile` ran `npm ci` without the
+app's `.npmrc`, so `engine-strict` never applied in the image build (C2).
+
+### 12.2 Fixes
+
+* **C1: cancelled outcomes and slot release (application).**
+  * **Defect:** under the SSE response's anyio cancel scope, `await asyncio.shield(write)`
+    returns immediately and leaves the write detached. The agent's graph task was also
+    cancelled without being awaited. So the generation slot could be released, and
+    shutdown could dispose the engine, before the cancelled outcome was stored.
+  * **Effects:** a client told the run was over could read a `streaming` row or a run
+    without its cancelled step, and a write cut off at shutdown leaked its connection.
+    These were the three flaky failures (missing cancelled step, unclosed asyncpg
+    connections, 5 instead of 1–2 API connections).
+  * **Fix:** `core/background.py` (`BackgroundWork`).
+    * Each answer and run gets its own group. Its must-complete writes, and its cancelled
+      graph task, are tracked.
+    * Its slots are released when *its* writes have landed: never waiting on other runs,
+      and at most 30 s, so a hung write delays a slot but cannot leak it.
+    * Shutdown drains every group before the engine is disposed: bounded at 10 s, then
+      cancellation with a 2 s grace.
+    * A failure is raised to the caller while it waits, and logged once it is gone.
+    * Cancellation still propagates to the caller; only the write is shielded.
+* **C2: web image engine check.** `.npmrc` is copied with the manifest, so a Node major
+  outside `engines` fails the image build (verified: Node 26 → `EBADENGINE`).
+* **C3: SQLAlchemy 2.0/2.1.** `spent_today` lets the statement type be inferred. mypy
+  is clean on both versions, and the integration suite passes on 2.1.9. The lock still
+  pins 2.0.x; no dependency was upgraded.
+* **C4: Dependabot rules.**
+  * react and react-dom are grouped.
+  * TypeScript majors are ignored until typescript-eslint supports 7.
+  * Python base images are held at 3.12.x and Node at 24.x, matching `.python-version`,
+    `requires-python`, `.nvmrc` and `engines`.
+  * Patch and security updates still flow, and CI still gates each one.
+  * No Dependabot PR was merged.
+* **C5: runtime pins.** `test_runtime_pins.py` fails if an image's Python minor or Node
+  major leaves the locked toolchain, or if the image's `npm ci` runs without `.npmrc`.
+  Verified against the Python 3.15 and Node 26 PRs and the old Dockerfile.
+
+### 12.3 Incident: the development database was migrated (0006 → 0007)
+
+* **What happened:** while reproducing the CI failure, CI's "Apply migrations" step
+  (`uv run alembic upgrade head`) was run locally with the development `.env` loaded and
+  `APP_ENV=test` exported. It migrated the development database `nexus` from `0006` to
+  `0007` at 12:40:22 UTC. The earlier statements in this report ("still at `0006`")
+  were true when written.
+* **Not the test suites:** the integration suite derives `<db>_test` and the browser
+  suite `<db>_e2e`; neither ever targeted `nexus`. The gap was the migration CLI itself:
+  nothing stopped a test-configured process from migrating a development database.
+* **Verification (read-only; no downgrade, reset or deletion):**
+  * revision `0007`; 9 documents, 7 conversations, 26 messages, 446 chunks, 23 ledger
+    rows;
+  * **embeddings:** all 446 chunks have a 384-dimension unit-norm vector (8 ready
+    documents, one model revision); the ninth document is the pre-existing `failed`
+    (`text_limit_exceeded`, 2026-11-27) and has no chunks; the HNSW index is valid;
+  * **ownership:** exactly as ADR 0034 specifies. One bootstrap owner,
+    `owner@localhost`, created at the migration time with **no password** (it cannot sign
+    in until `nexus-admin set-password`), owns all 9 documents and 7 conversations; all
+    23 ledger rows are attributed;
+  * no orphaned chunks or messages, no `streaming` rows; no document, conversation,
+    message or ledger row was created or changed on 2026-12-01.
+* **Safeguard (fail closed):** `db/migration_guard.py`, called by `migrations/env.py`
+  before any connection.
+  * With `APP_ENV=test`, only a disposable database may be migrated: suffix `_test` or
+    `_e2e`.
+  * Development (`APP_ENV=local`, `make migrate`) and production (the `migrate` service)
+    are unaffected.
+  * CI's backend and model jobs now use the disposable database `nexus_ci_test`, so their
+    migration step still covers the CLI path that production uses.
+  * The migration-0007 test's scratch database is now `<db>_m7_test`.
+  * **Regression tests:** the exact accident is replayed through the real `alembic` CLI
+    with nothing listening on the port. It is refused before connecting; with the guard
+    disabled, it tries to connect. Guard rules have their own tests.
+
+### 12.4 Review of the background-task tracker
+
+| Concern | Finding | Result |
+|---|---|---|
+| Task exceptions | A failure after the caller was cancelled (including the race where the write had just finished) and failures of tracked tasks would have gone unretrieved | Logged once (`background_write_failed`); a waiting caller still gets the exception and nothing else logs it. Unit-tested |
+| Cancellation propagation | The caller must still be cancelled | `CancelledError` is re-raised; only the write is shielded. Unit-tested |
+| Slot release | The first version waited on *all* pending work app-wide (one lingering run could hold every slot) and without a bound | Per-run groups; release after that run's work or after 30 s at most, exactly once. Unit-tested |
+| Shutdown timeout | After the bound, stragglers were cancelled and then awaited without a bound | `asyncio.wait` with deadlines: 10 s drain, 2 s cancellation grace, so shutdown never hangs, even on a task that ignores cancellation. Unit-tested |
+| Connection cleanup | Writes use `async with sessionmaker()`; drain runs before `engine.dispose()` | No `nexus-api` connection remains after shutdown during a slowed cancelled write. Integration-tested |
+| Budget reservation settlement | Abandon settles the admission reservation to 0; a cancelled run keeps its reservation (usage unknown, by design) | Settlement and closed rows land before the slots are free, even when cancelled mid-write; if the drain bound is hit, the reservation stays (it never under-counts) and startup recovery marks the row interrupted. Integration-tested; acceptance "both interrupted answers keep their spend reservation" |
+
+All four new cancellation tests fail on `d3a75b4` and pass with the fix. They fail
+deterministically, because the writes are slowed down.
+
+### 12.5 Final verification (2026-12-01, locked dependencies, each suite counted once)
+
+Throwaway PostgreSQL (`nexus_ci_test`, like CI); isolated Compose projects for the
+stack; no API key in any environment.
+
+| Suite | Result |
+|---|---|
+| Backend unit (including the 2 RAGAS tests, `eval` group from the lock) | **324** passed, 0 skipped |
+| Alembic CLI migration with `APP_ENV=test` on the disposable database | passed (the CI step) |
+| Backend integration (real PostgreSQL) | **189** passed (185 + 4 cancellation tests) |
+| Flake check | full integration suite 8 runs in a row with no failure and no unclosed-connection warning; the formerly flaky test 0/25 (before: 1/25) |
+| Real embedding model | **15** passed |
+| Browser e2e, scripted backend | **22** passed |
+| Deployed-stack acceptance (`acceptance.sh`) | **62** checks and **8** browser tests passed, including "stop mid-answer stored as cancelled" and "both interrupted answers keep their spend reservation" |
+| Backup and restore drill | passed: restored data identical; a damaged backup changed nothing |
+| Security mutation testing | **19/19 killed** |
+| Lint, format, mypy (152 files), ESLint, tsc, production build | clean |
+| Trivy, `nexus-api`, `nexus-web`, `nexus-postgres` | pass |
+| pip-audit / gitleaks (full history and the staged change) | 0 / no leaks |
+| Paid calls | none, $0.00 |
+
+**Two advisories published on 2026-12-01, after `d3a75b4`'s green CI:**
+* **npm audit, CRITICAL:** cross-spawn 7.0.6 (GHSA-ghv9-86vm-4v8m). Windows-only
+  command injection, reached only through `eslint`, a dev dependency that is not in any
+  image.
+* **Trivy, HIGH:** OpenSSL 3.5.9-r0 in `caddy:2.11.9-alpine` (CVE-2026-124709). A QUIC
+  memory-leak denial of service; only `443/tcp` is published, so QUIC is unreachable.
+  Upstream has not rebuilt the image.
+
+Neither comes from this change, but both fail CI on any new commit. **With your approval
+they are fixed in a separate, following commit** (§12.7) rather than suppressed.
+
+**Environment slips in the first run, corrected and rerun:**
+* stale Playwright HTML reports (git-ignored) were linted by ESLint;
+* the e2e servers expect the base database `nexus`, like CI's e2e job;
+* exported `POSTGRES_*` overrode the acceptance project's generated administrator
+  credential (Compose interpolation prefers the shell).
+
+All three pass when run as CI runs them.
+
+**Observation (not changed):** because of that interpolation rule, `make deploy-up`
+from a shell that exports `POSTGRES_USER` or `POSTGRES_PASSWORD` would use those values
+instead of `deploy/.env.db`. Unsetting them in the deploy targets is a candidate
+hardening for after the release.
+
+### 12.6 Release status
+
+* No technical release blocker.
+* The commit stays unpushed and the tag is not created: you push, remote CI must be
+  green on that commit, then `v1.0.0` is tagged.
+* After the push, Dependabot is expected to:
+  * close or stop reopening the TypeScript 7 and Python 3.15 PRs;
+  * replace the react-dom PR with a grouped one;
+  * leave the Node 26 PR red (correctly).
+
+  The SQLAlchemy 2.1 PR should turn green after its rebase; whether to take it is a
+  separate decision.

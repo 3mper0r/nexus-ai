@@ -149,6 +149,7 @@ def create_app(
             model,
             executor,
             generation_slots=chat.slots,
+            background=chat.background,
             ready=lambda: chat.ready,
             tracing=tracer,
         )

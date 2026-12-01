@@ -17,6 +17,7 @@ from nexus_api.core.config import Settings
 from nexus_api.core.logging import configure_logging
 from nexus_api.db import models as _models  # noqa: F401 - registers tables on Base.metadata
 from nexus_api.db.base import Base
+from nexus_api.db.migration_guard import check_migration_target
 from nexus_api.db.roles import RUNTIME_ROLE
 
 config = context.config
@@ -25,6 +26,8 @@ config = context.config
 # throwaway test database) may inject Settings; the CLI reads the environment.
 _injected = config.attributes.get("settings")
 settings: Settings = _injected if isinstance(_injected, Settings) else Settings()
+# Before anything connects: a test-configured run only migrates a disposable database.
+check_migration_target(settings)
 
 # Programmatic callers can pass configure_logger=False to keep their own logging.
 if config.attributes.get("configure_logger", True):

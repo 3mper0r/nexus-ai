@@ -50,6 +50,7 @@ from nexus_api.agent.tools import (
     error_outcome,
     parse_input,
 )
+from nexus_api.core.background import BackgroundWork
 from nexus_api.core.config import Settings
 from nexus_api.llm.generator import CitationRef, GenerationError, TextDelta
 from nexus_api.llm.pricing import PRICES, TokenUsage, cost_usd, reservation_usd
@@ -193,8 +194,12 @@ class AgentRunner:
         limits: AgentLimits,
         first_usage_id: uuid.UUID,
         trace: Observation = NOOP,
+        background: BackgroundWork | None = None,
     ) -> None:
         self._model = model
+        # Tracks the graph task while its cancellation cleanup (which records the
+        # cancelled steps) runs on, so the run is not reported over before it lands.
+        self._background = background
         self._trace = trace  # parent of one generation per model call, one span per tool
         self._executor = executor
         # The run's owner, from the validated session: every tool call is scoped to it.
@@ -294,6 +299,8 @@ class AgentRunner:
         finally:
             if not task.done():
                 task.cancel()
+                if self._background is not None:
+                    self._background.track(task)
 
     # --- nodes -----------------------------------------------------------------------
 

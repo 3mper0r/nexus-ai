@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Select, delete, func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus_api.db.models import (
@@ -94,18 +94,16 @@ def _start_of_today_utc() -> datetime:
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _spent_today_query(user_id: uuid.UUID | None = None) -> Select[tuple[Decimal]]:
+async def spent_today(session: AsyncSession, user_id: uuid.UUID | None = None) -> Decimal:
+    """Global spend today, or one user's when ``user_id`` is given."""
+    # The statement's type is inferred, never spelled out: SQLAlchemy 2.0 types it
+    # ``Select[tuple[T]]`` and 2.1 ``Select[T]``, so no annotation fits both.
     statement = select(
         func.coalesce(func.sum(func.coalesce(LlmUsage.cost_usd, LlmUsage.reserved_cost_usd)), 0)
     ).where(LlmUsage.created_at >= _start_of_today_utc())
     if user_id is not None:
         statement = statement.where(LlmUsage.user_id == user_id)
-    return statement
-
-
-async def spent_today(session: AsyncSession, user_id: uuid.UUID | None = None) -> Decimal:
-    """Global spend today, or one user's when ``user_id`` is given."""
-    value = (await session.execute(_spent_today_query(user_id))).scalar_one()
+    value = (await session.execute(statement)).scalar_one()
     return Decimal(value or 0)
 
 

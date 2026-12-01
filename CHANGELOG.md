@@ -3,7 +3,7 @@
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/); the
 format follows [Keep a Changelog](https://keepachangelog.com/).
 
-## [1.0.0] - unreleased (pending audit, commit and green CI; see the release checklist)
+## [1.0.0] - 2026-12-01
 
 The first deployable release (milestone M6). No new product features.
 
@@ -81,6 +81,32 @@ The first deployable release (milestone M6). No new product features.
   * streaming and answer rendering through the whole chain;
   * graceful and crash interruption with spend reservations;
   * a damaged-backup phase in the restore drill.
+
+### Fixed after the first push (2026-12-01; M6 report §12)
+* **Cancelled answers and runs are stored before their slot is released.**
+  * **Problem:** under the streaming response's cancel scope, the shielded final writes
+    ran detached, and the agent's graph task was cancelled without being awaited. A
+    freed slot could therefore precede the stored `cancelled` outcome, and shutdown could
+    cut off such a write and leak its connection (a rare CI flake).
+  * **Fix:** must-complete writes are tracked per answer and run (`BackgroundWork`).
+    Slots are released when that run's writes have landed, after at most 30 s, and
+    shutdown drains them, bounded, before disposing the engine.
+* **The web image enforces the Node version:** `npm ci` in the image now runs with the
+  app's `.npmrc` (`engine-strict`). Before, a Node 26 base image built and passed CI.
+* `spent_today` type-checks with SQLAlchemy 2.0 and 2.1 (the lock still pins 2.0).
+
+### Security and reliability (after the first push)
+* **Test runs cannot migrate a development or production database:** with
+  `APP_ENV=test`, migrations refuse any database without a `_test` or `_e2e` suffix,
+  before connecting. CI's backend and model jobs use the disposable `nexus_ci_test`. This
+  closes the gap through which the development database was migrated to `0007` during
+  the investigation; it was verified intact (M6 report §12.3).
+* **Dependabot:**
+  * react and react-dom are updated together;
+  * TypeScript majors wait for typescript-eslint support;
+  * Python and Node base images stay on the locked 3.12 and 24 lines.
+
+  Tests fail if an image leaves the locked toolchain.
 
 ## M5 - 2026-11-29 (`13717c8`)
 Accounts with email and password, server-side sessions and CSRF (ADR 0031); per-user

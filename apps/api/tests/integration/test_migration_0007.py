@@ -34,7 +34,8 @@ COUNTED = (
 
 @pytest.fixture
 def scratch(test_settings: Settings, base_settings: Settings) -> Iterator[Settings]:
-    name = f"{test_settings.postgres_db}_m7"
+    # A disposable suffix: test runs may only migrate *_test databases (migration_guard).
+    name = f"{test_settings.postgres_db}_m7_test"
     asyncio.run(
         _admin_execute(
             base_settings,

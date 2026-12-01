@@ -1,4 +1,6 @@
 # M6 (D11): weekly update proposals; every update still passes CI before a human merges.
+# Ignore rules below only stop proposals the project cannot take as a single bump; patch
+# and in-range updates (including security fixes) still flow, and CI still gates each one.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -12,10 +14,28 @@ updates:
     directory: /apps/web
     schedule: { interval: weekly }
     open-pull-requests-limit: 5
+    groups:
+      # react-dom X.Y.Z declares a peer dependency on react ^X.Y.Z: bumped alone, `npm ci`
+      # fails with ERESOLVE. The two always move together.
+      react:
+        patterns: [react, react-dom]
+    ignore:
+      # typescript-eslint (via eslint-config-next) refuses TypeScript 7 at load time, so
+      # a TS 7 bump breaks lint. Revisit when typescript-eslint supports it.
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
   # Base images of deploy/*.Dockerfile (literal FROM lines) and Caddy in compose.yaml.
   - package-ecosystem: docker
     directories: [/deploy]
     schedule: { interval: weekly }
+    ignore:
+      # The runtime matches the locked toolchain: Python 3.12 (.python-version,
+      # requires-python ==3.12.*) and Node 24 (.nvmrc, engines <25). A newer minor or
+      # major is a deliberate migration, not an image bump; the builds refuse it anyway.
+      - dependency-name: python
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: node
+        update-types: [version-update:semver-major]
   - package-ecosystem: docker-compose
     directories: [/deploy]
     schedule: { interval: weekly }

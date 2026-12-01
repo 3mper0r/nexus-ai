@@ -27,6 +27,7 @@ from typing import Any, cast
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus_api.core.background import BackgroundWork
 from nexus_api.core.config import Settings
 from nexus_api.db.models import MessageStatus
 from nexus_api.documents.repository import search_chunks
@@ -55,6 +56,9 @@ from nexus_api.rag.errors import (
 from nexus_api.rag.prompt import NO_CONTEXT_ANSWER, SYSTEM_PROMPT, history_turns, prompt_chars
 
 logger = structlog.stdlib.get_logger(__name__)
+
+# Bound on waiting, at shutdown, for outcomes still being written (a few DB writes).
+SHUTDOWN_DRAIN_SECONDS = 10.0
 
 SseEvent = dict[str, Any]  # {"event": name, "data": payload}
 
@@ -90,6 +94,8 @@ class PreparedAnswer:
     released: bool = False  # the generation slot has been given back
     trace: Observation = field(default=NOOP)  # root observation of this answer
     generation: Observation = field(default=NOOP)  # the model call
+    # Writes of this answer that outlive a cancelled request (a group of the service's).
+    work: BackgroundWork = field(default_factory=BackgroundWork)
 
 
 def _seconds_until_utc_midnight() -> int:
@@ -116,6 +122,9 @@ class ChatService:
         self._generator = generator
         self._recovery_retry_seconds = recovery_retry_seconds
         self.slots = GenerationSlots(settings.llm_max_concurrent_generations)
+        # Root of every answer's and run's work (shared with the agent service): drained
+        # at shutdown.
+        self.background = BackgroundWork()
         self._ready = False
         self._recovery_task: asyncio.Task[None] | None = None
 
@@ -154,6 +163,9 @@ class ChatService:
         if self._recovery_task is not None and not self._recovery_task.done():
             self._recovery_task.cancel()
             await asyncio.gather(self._recovery_task, return_exceptions=True)
+        # Outcomes of cancelled answers and runs still being written: before the
+        # engine they need is disposed.
+        await self.background.drain(SHUTDOWN_DRAIN_SECONDS)
 
     # --- phase 1: admission ---------------------------------------------------------
 
@@ -272,6 +284,7 @@ class ChatService:
                 None,
                 [],
                 settings.llm_model,
+                work=self.background.group(),
             )
 
         request = GenerationRequest(
@@ -330,14 +343,17 @@ class ChatService:
             request,
             documents,
             settings.llm_model,
+            work=self.background.group(),
         )
 
     # --- phase 2: streaming -----------------------------------------------------------
 
     def _release(self, prepared: PreparedAnswer) -> None:
+        # The slot is given back once the outcome is stored, even if the write runs
+        # on after a cancellation: a free slot means the answer row is final.
         if not prepared.released:
             prepared.released = True
-            self.slots.release()
+            prepared.work.after_pending(self.slots.release)
 
     async def abandon(self, prepared: PreparedAnswer) -> None:
         """Clean up an admitted answer whose stream never started (the client went away
@@ -527,7 +543,7 @@ class ChatService:
         which the next startup marks interrupted."""
         _trace_outcome(prepared, result)
         try:
-            await asyncio.shield(
+            await prepared.work.shielded(
                 repository.finalize_generation(self._sessionmaker, prepared.message_id, result)
             )
         except Exception:

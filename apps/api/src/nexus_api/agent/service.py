@@ -40,6 +40,7 @@ from nexus_api.agent.graph import (
 from nexus_api.agent.model import AgentModel
 from nexus_api.agent.prompt import AGENT_SYSTEM_PROMPT
 from nexus_api.agent.tools import ToolExecutor
+from nexus_api.core.background import BackgroundWork
 from nexus_api.core.config import Settings
 from nexus_api.db.models import AgentRunStatus, MessageStatus
 from nexus_api.llm.generator import GenerationError
@@ -80,6 +81,8 @@ class PreparedRun:
     released: bool = False
     _slots: list[GenerationSlots] = field(default_factory=list)
     trace: Observation = field(default=NOOP)  # root observation of this run
+    # Writes of this run that outlive a cancelled request (a group of the service's).
+    work: BackgroundWork = field(default_factory=BackgroundWork)
 
 
 def build_messages(question: str, history: list[tuple[str, str]]) -> list[BaseMessage]:
@@ -106,10 +109,12 @@ class AgentService:
         executor: ToolExecutor,
         *,
         generation_slots: GenerationSlots,
+        background: BackgroundWork,
         ready: Callable[[], bool],
         tracing: Tracing = DISABLED,
     ) -> None:
         self._sessionmaker = sessionmaker
+        self._background = background
         self._tracing = tracing
         self._settings = settings
         self._model = model
@@ -240,13 +245,16 @@ class AgentService:
             first_usage_id=first_usage_id,
             messages=messages,
             model=self._model.model_name,
+            work=self._background.group(),
         )
 
     def _release(self, prepared: PreparedRun) -> None:
+        # Slots are given back once the run's writes have landed, including those that
+        # run on after a cancellation: a free slot means the run's rows are final.
         if not prepared.released:
             prepared.released = True
             for slots in prepared._slots:
-                slots.release()
+                prepared.work.after_pending(slots.release)
 
     async def abandon(self, prepared: PreparedRun) -> None:
         """The stream never started (client gone before the first byte): the first
@@ -256,7 +264,7 @@ class AgentService:
         prepared.started = True
         try:
             logger.info("agent_run_abandoned", run_id=str(prepared.run_id))
-            await asyncio.shield(self._abandon(prepared))
+            await prepared.work.shielded(self._abandon(prepared))
         except Exception:
             logger.exception("agent_abandon_failed", run_id=str(prepared.run_id))
         finally:
@@ -344,6 +352,7 @@ class AgentService:
             limits=self.limits,
             first_usage_id=prepared.first_usage_id,
             trace=prepared.trace,
+            background=prepared.work,
         )
         runner_ref.append(runner)
         started = time.perf_counter()
@@ -512,8 +521,11 @@ class AgentService:
         trace.end(str(status), error=error_code)
         try:
             # Shielded: a second cancellation must not abort the final writes. Under
-            # anyio's cancel scope the code after this await may not run; the writes do.
-            await asyncio.shield(self._persist(prepared, outcome, run_status, stop_reason, result))
+            # anyio's cancel scope the code after this await may not run; the writes do,
+            # tracked so the slots wait for them.
+            await prepared.work.shielded(
+                self._persist(prepared, outcome, run_status, stop_reason, result)
+            )
         except Exception:
             logger.exception("agent_finalize_failed", run_id=str(prepared.run_id))
         return outcome

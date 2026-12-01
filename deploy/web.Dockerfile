@@ -8,7 +8,9 @@
 FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
-COPY apps/web/package.json apps/web/package-lock.json ./
+# .npmrc comes with the manifest so engine-strict applies here too: an image whose Node
+# major is outside package.json "engines" fails to build instead of shipping.
+COPY apps/web/package.json apps/web/package-lock.json apps/web/.npmrc ./
 RUN npm ci --no-audit --no-fund
 COPY apps/web/ ./
 RUN npm run build \
