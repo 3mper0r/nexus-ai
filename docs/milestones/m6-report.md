@@ -596,6 +596,40 @@ from a shell that exports `POSTGRES_USER` or `POSTGRES_PASSWORD` would use those
 instead of `deploy/.env.db`. Unsetting them in the deploy targets is a candidate
 hardening for after the release.
 
+### 12.7 The two new advisories, fixed (separate commit, approved)
+
+* **cross-spawn 7.0.6 → 7.1.2.**
+  * The change is lockfile-only: one entry's version, URL and integrity.
+  * Same dependencies and engines; the only consumer is ESLint (dev).
+  * `npm audit` reports 0 vulnerabilities.
+* **`nexus-caddy`:** `deploy/caddy.Dockerfile` puts `apk upgrade` on the unchanged
+  digest-pinned `caddy:2.11.9-alpine`, giving OpenSSL 3.5.9-r2 and Caddy 2.11.9 with no
+  setuid programs.
+  * Compose runs it, `make deploy-build` builds it, preflight requires it, and CI scans
+    it with `deploy/caddy.trivyignore`.
+  * The acceptance positive control uses it, and its setuid check now covers it.
+  * Dependabot keeps tracking the literal `FROM` line.
+  * Nothing about Caddy's configuration, ports or capabilities changed.
+* **Not done:** no exception was added, no scan or gate was relaxed, and no Dependabot
+  PR was merged.
+
+**Verification of this commit** (same environment rules as §12.5; the stack in clean
+Compose projects):
+
+| Suite | Result |
+|---|---|
+| npm audit (high) | **0** vulnerabilities |
+| Trivy CI gate, all four images (`nexus-api`, `nexus-web`, `nexus-postgres`, `nexus-caddy`) | pass, 0 fixable HIGH/CRITICAL |
+| Backend unit | **324** passed |
+| Frontend lint, typecheck, build | clean |
+| Browser e2e | **22** passed |
+| Deployed-stack acceptance | **63** checks (62 + `nexus-caddy` setuid) and **8** browser tests passed |
+| Backup and restore drill | passed |
+| pip-audit / gitleaks | 0 / no leaks |
+
+Backend source, integration, model and mutation results are unchanged from §12.5: this
+commit touches no backend code.
+
 ### 12.6 Release status
 
 * No technical release blocker.

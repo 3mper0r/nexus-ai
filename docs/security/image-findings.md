@@ -3,8 +3,8 @@
 * Scanner: Trivy 0.69.1 (digest-pinned), HIGH and CRITICAL, 2026-11-30.
 * **All four images the deployment runs are scanned in CI** (audit F11: before the audit
   only `nexus-api` and `nexus-web` were): `nexus-api`, `nexus-web`, `nexus-postgres`
-  (pgvector 0.8.7 / PostgreSQL 17 plus Debian security updates, no gosu) and Caddy
-  2.11.9. CI fails on any HIGH/CRITICAL finding with a fix that is not listed with a
+  (pgvector 0.8.7 / PostgreSQL 17 plus Debian security updates, no gosu) and
+  `nexus-caddy` (Caddy 2.11.9 plus Alpine security updates, since 2026-12-01). CI fails on any HIGH/CRITICAL finding with a fix that is not listed with a
   reason and an expiry date in `.trivyignore` (ours: empty) or
   `deploy/caddy.trivyignore` (2 entries, below).
 
@@ -82,6 +82,12 @@ PostgreSQL itself maps `libgssapi_krb5`/`libkrb5`, `libldap`/`liblber`, `libxml2
 | sqlite, perl, util-linux, ncurses, zlib, gzip, acl | as above | Same reasoning as for our images. Perl and `Archive::Tar` are never invoked; `libfdisk` is not used. **Not reachable** |
 
 ## Caddy 2.11.9 (`deploy/caddy.trivyignore`, expiry 2027-02-28)
+
+Since 2026-12-01 the deployment runs `nexus-caddy`, built from
+`deploy/caddy.Dockerfile`: the same digest-pinned base plus `apk upgrade`. That fixed
+CVE-2026-124709 (OpenSSL 3.5.9-r0 → 3.5.9-r2, a QUIC memory-leak denial of service; QUIC
+was not reachable anyway, since only `443/tcp` is published) before upstream rebuilt
+the image. The two exceptions below are in the Caddy binary and are unchanged.
 
 | CVE | Package | Fix | Assessment |
 |---|---|---|---|

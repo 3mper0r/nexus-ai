@@ -108,6 +108,16 @@ The first deployable release (milestone M6). No new product features.
 
   Tests fail if an image leaves the locked toolchain.
 
+### Security advisories published on 2026-12-01 (M6 report §12.7)
+* **Caddy:** the edge now runs `nexus-caddy`, built from the same digest-pinned
+  `caddy:2.11.9-alpine` plus `apk upgrade`, like the other three images. This fixes
+  OpenSSL CVE-2026-124709, a QUIC denial of service (QUIC was not published).
+  * CI builds and scans the image.
+  * Preflight requires it.
+  * The acceptance setuid check covers it.
+* **cross-spawn 7.0.6 → 7.1.2** (GHSA-ghv9-86vm-4v8m, Windows-only, dev dependency of
+  ESLint): a lockfile-only change.
+
 ## M5 - 2026-11-29 (`13717c8`)
 Accounts with email and password, server-side sessions and CSRF (ADR 0031); per-user
 ownership in services and SQL, per-user daily budget (ADR 0032); MCP access boundary

@@ -274,7 +274,7 @@ jobs:
           scan nexus-api:ci .trivyignore
           scan nexus-web:ci .trivyignore
           scan nexus-postgres:ci .trivyignore
-          scan "$(sed -n 's/^ *image: \(caddy:[^ ]*\)$/\1/p' deploy/compose.yaml)" deploy/caddy.trivyignore
+          scan nexus-caddy:ci deploy/caddy.trivyignore
 
       - name: Set up Node.js (from .nvmrc)
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0

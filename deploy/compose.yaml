@@ -168,8 +168,9 @@ services:
         limits: {cpus: "1.0", memory: 512m}
 
   caddy:
-    # 2.11.9 (M6 audit F11: 2.10.2 had 106 fixable HIGH/CRITICAL findings).
-    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    # Caddy 2.11.9 plus Alpine security updates, built from deploy/caddy.Dockerfile
+    # (M6 audit F11: 2.10.2 had 106 fixable HIGH/CRITICAL findings).
+    image: nexus-caddy:${NEXUS_VERSION:-local}
     restart: unless-stopped
     ports:
       - "${HTTP_PORT:-80}:80"

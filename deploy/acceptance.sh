@@ -92,7 +92,7 @@ for service in postgres api web caddy; do
 done
 # Positive control: on the same network the probe reaches a throwaway target, so a
 # failure to reach our services below is isolation, not a broken probe.
-CADDY_IMAGE="$(sed -n 's/^ *image: \(caddy:[^ ]*\)$/\1/p' compose.yaml)"
+CADDY_IMAGE="nexus-caddy:$NEXUS_VERSION"
 docker run -d --rm --name nexus-accept-probe-target --network bridge "$CADDY_IMAGE" \
   caddy respond --listen :8080 ok >/dev/null
 target_ip="$(docker inspect -f '{{.NetworkSettings.IPAddress}}' nexus-accept-probe-target)"
@@ -149,7 +149,7 @@ for service in api web postgres caddy; do
       && pass "$service read-only root filesystem" || fail "$service root filesystem writable"
   fi
 done
-for image in nexus-api nexus-web nexus-postgres; do
+for image in nexus-api nexus-web nexus-postgres nexus-caddy; do
   setuid="$(docker run --rm --entrypoint sh "$image:$NEXUS_VERSION" -c 'find / -xdev -perm /6000 -type f 2>/dev/null | wc -l')"
   [[ "$setuid" == 0 ]] && pass "$image: no setuid/setgid programs" || fail "$image: $setuid setuid/setgid programs"
 done

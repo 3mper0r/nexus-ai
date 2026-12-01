@@ -37,7 +37,7 @@ domain="$(value NEXUS_DOMAIN "$env_file")"
 if [[ -n "$domain" && "$domain" != localhost && -z "$(value ACME_EMAIL "$env_file")" ]]; then
   fail "ACME_EMAIL is required for a real domain (Let's Encrypt contact)"
 fi
-for image in "nexus-api:${NEXUS_VERSION:-local}" "nexus-web:${NEXUS_VERSION:-local}" "nexus-postgres:${NEXUS_VERSION:-local}"; do
+for image in "nexus-api:${NEXUS_VERSION:-local}" "nexus-web:${NEXUS_VERSION:-local}" "nexus-postgres:${NEXUS_VERSION:-local}" "nexus-caddy:${NEXUS_VERSION:-local}"; do
   docker image inspect "$image" >/dev/null 2>&1 || fail "image $image is missing: run make deploy-build"
 done
 echo "preflight ok"

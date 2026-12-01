@@ -183,13 +183,15 @@ DEPLOY := cd deploy && NEXUS_VERSION=$(NEXUS_VERSION) docker compose --env-file 
 deploy-init: ## Create deploy/.env (settings) and deploy/.env.db (generated DB credentials)
 	deploy/init-env.sh
 
-deploy-build: ## Build the API, web and database images (pinned bases, baked model)
+deploy-build: ## Build the API, web, database and Caddy images (pinned bases, baked model)
 	$(DOCKER_BUILD_ENV) docker build -f deploy/api.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
 		--build-arg REVISION=$(NEXUS_REVISION) -t nexus-api:$(NEXUS_VERSION) .
 	$(DOCKER_BUILD_ENV) docker build -f deploy/web.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
 		--build-arg REVISION=$(NEXUS_REVISION) -t nexus-web:$(NEXUS_VERSION) .
 	$(DOCKER_BUILD_ENV) docker build -f deploy/postgres.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
 		-t nexus-postgres:$(NEXUS_VERSION) deploy
+	$(DOCKER_BUILD_ENV) docker build -f deploy/caddy.Dockerfile --build-arg VERSION=$(NEXUS_VERSION) \
+		-t nexus-caddy:$(NEXUS_VERSION) deploy
 
 deploy-up: ## Migrate and start the stack; waits until every service is healthy
 	deploy/preflight.sh

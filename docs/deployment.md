@@ -34,7 +34,7 @@ flowchart LR
 
 | Service | Image | Networks | Published | Limits | Notes |
 |---|---|---|---|---|---|
-| `caddy` | `caddy:2.11.9-alpine` (digest-pinned) | edge | 80, 443 | 0.5 CPU, 128 MiB | Only public container. Let's Encrypt for a real domain, local CA for `localhost` |
+| `caddy` | `nexus-caddy` (Caddy 2.11.9 Alpine, digest-pinned, Alpine updates) | edge | 80, 443 | 0.5 CPU, 128 MiB | Only public container. Let's Encrypt for a real domain, local CA for `localhost` |
 | `web` | `nexus-web` (Node 24, standalone) | edge, app | none | 1 CPU, 512 MiB | Fixed address on `app`: the API trusts exactly this IP |
 | `api` | `nexus-api` (Python 3.12, CPU torch, model) | app, db | none | 2 CPU, 2.5 GiB | Exactly one process; connects as `nexus_app` (rows only); read-only root |
 | `db-init` | `nexus-api` | db | none | – | One-shot, as the database administrator: roles, pgvector, ownership, grants (ADR 0040) |
@@ -45,7 +45,7 @@ Hardening (verified by `make deploy-acceptance`):
 * **Users:** the API runs as uid 10001, the web server as `node`, PostgreSQL as
   `postgres`. None of them holds a Linux capability (`cap_drop: ALL`); Caddy keeps only
   `NET_BIND_SERVICE` for ports 80 and 443.
-* **No setuid programs:** our three images contain no setuid or setgid programs, so a
+* **No setuid programs:** our four images contain no setuid or setgid programs, so a
   compromised process cannot raise its privileges (M6 audit F8). `no-new-privileges` is
   not set: with AppArmor on older kernels (seen on 5.4 with Docker 29) it makes every
   `exec` fail.
