@@ -5,7 +5,7 @@
 
 # Images are named literally (not through ARG) so Dependabot can propose updates (M6 audit
 # F12). Node 24.22.3: the newest 24.x patch release (M6 audit).
-FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS build
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 # .npmrc comes with the manifest so engine-strict applies here too: an image whose Node
@@ -18,7 +18,7 @@ RUN npm run build \
  && cp -r .next/static .next/standalone/.next/static \
  && if [ -d public ]; then cp -r public .next/standalone/public; fi
 
-FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS runtime
+FROM node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS runtime
 ARG VERSION=dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="nexus-web" \
