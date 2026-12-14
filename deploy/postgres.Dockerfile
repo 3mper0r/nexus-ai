@@ -1,7 +1,7 @@
 # NEXUS AI database image (M6 audit F11): the official pgvector image, pinned by digest,
 # plus Debian security updates (fixable HIGH findings in PAM and zstd), the same policy
 # as the API and web images. Data format and configuration are the official image's.
-FROM pgvector/pgvector:0.8.7-pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+FROM pgvector/pgvector:1.0.0-pg17-bookworm@sha256:0a878d7e36210c23fc5a08d526a399a0c27726ac33e739e3dbfc78f5dea106ba
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="nexus-postgres" \
       org.opencontainers.image.version="${VERSION}"
